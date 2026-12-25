@@ -2,7 +2,7 @@
 
 Self-contained: starts as a FastAPI startup hook (registered next to the
 existing routes). Does NOT touch the orchestrator. Runs in the same event
-loop as the API. Safe to disable via PATTERN_ENGINE_SCHEDULER=0 env var.
+loop as the API. Off by default; enable with PATTERN_ENGINE_SCHEDULER=1 env var.
 
 Schedule (IST):
 - 22:30 daily : refresh_pattern_stats() across all patterns / all windows

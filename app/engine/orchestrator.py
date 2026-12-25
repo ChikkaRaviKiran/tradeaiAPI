@@ -288,6 +288,10 @@ class Orchestrator:
         )
         if not settings.pdh_pdl_scanner_enabled:
             logger.info("[PDHPDL] Scanner disabled via config (PDH_PDL_SCANNER_ENABLED=false)")
+        if not settings.move_det_scanner_enabled:
+            logger.info("[MoveDet] Scanner disabled via config (MOVE_DET_SCANNER_ENABLED=false)")
+        if not settings.move_det_bull_scanner_enabled:
+            logger.info("[MoveDetBull] Scanner disabled via config (MOVE_DET_BULL_SCANNER_ENABLED=false)")
 
         # Safety: surface scanners holding a broker with no live client.
         # When TRADING_ACCOUNT=dhan but credentials are missing/expired at
@@ -1736,19 +1740,23 @@ class Orchestrator:
 
             # ── SIGNAL SCANNERS (Move Detection + Bullish + PDH/PDL) ────
             # Mutex: only one of the scanners can hold a live trade at a time.
+            # A disabled scanner still runs while it holds a trade so the
+            # open position keeps getting SL/target/exit management.
             if symbol == "NIFTY":
                 md_in_trade = self.move_detection_scanner.is_in_trade()
                 mdb_in_trade = self.move_detection_scanner_bull.is_in_trade()
                 pdh_in_trade = self.pdh_pdl_scanner.is_in_trade()
-                await self.move_detection_scanner.run_cycle(
-                    df_today, instrument, cycle,
-                    peer_in_trade=(mdb_in_trade or pdh_in_trade),
-                )
-                await self.move_detection_scanner_bull.run_cycle(
-                    df_today, instrument, cycle,
-                    peer_in_trade=(md_in_trade or pdh_in_trade),
-                )
-                if settings.pdh_pdl_scanner_enabled:
+                if settings.move_det_scanner_enabled or md_in_trade:
+                    await self.move_detection_scanner.run_cycle(
+                        df_today, instrument, cycle,
+                        peer_in_trade=(mdb_in_trade or pdh_in_trade),
+                    )
+                if settings.move_det_bull_scanner_enabled or mdb_in_trade:
+                    await self.move_detection_scanner_bull.run_cycle(
+                        df_today, instrument, cycle,
+                        peer_in_trade=(md_in_trade or pdh_in_trade),
+                    )
+                if settings.pdh_pdl_scanner_enabled or pdh_in_trade:
                     await self.pdh_pdl_scanner.run_cycle(
                         df_today, instrument, cycle,
                         peer_in_trade=(md_in_trade or mdb_in_trade),

@@ -37,7 +37,14 @@ class Settings(BaseSettings):
     # PDH/PDL Breakout Scanner (previous day high/low breakout, paper-only)
     # Backtest: N=121 trades, Spot WR ~64% PF 1.45, Opt WR 72.7% Opt PF 4.86
     # over 131 days. Stop=15 pts, Target=60 pts (R:R 1:4). Mutex w/ peers.
-    pdh_pdl_scanner_enabled: bool = Field(default=True, alias="PDH_PDL_SCANNER_ENABLED")
+    # Stopped by default; set PDH_PDL_SCANNER_ENABLED=true to re-enable.
+    pdh_pdl_scanner_enabled: bool = Field(default=False, alias="PDH_PDL_SCANNER_ENABLED")
+
+    # Move-Detection scanners (bearish PE / bullish CE). Stopped by default;
+    # set MOVE_DET_SCANNER_ENABLED / MOVE_DET_BULL_SCANNER_ENABLED=true to
+    # re-enable. A trade already open when disabled is still managed to exit.
+    move_det_scanner_enabled: bool = Field(default=False, alias="MOVE_DET_SCANNER_ENABLED")
+    move_det_bull_scanner_enabled: bool = Field(default=False, alias="MOVE_DET_BULL_SCANNER_ENABLED")
 
     # MoveDet scanner — env-level fallbacks. The per-strategy JSON
     # (data/move_det_exec_settings.json) takes precedence at runtime;

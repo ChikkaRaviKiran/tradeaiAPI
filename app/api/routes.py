@@ -473,9 +473,10 @@ async def lifespan(app: FastAPI):
     except Exception as _pos_e:
         logger.warning("positioning storage init failed: %s", _pos_e)
 
-    # Pattern Engine: seed defaults + start nightly scheduler (isolated subsystem)
+    # Pattern Engine: seed defaults + start nightly scheduler (isolated subsystem).
+    # Stopped by default; set PATTERN_ENGINE_SCHEDULER=1 to re-enable.
     import os
-    if os.environ.get("PATTERN_ENGINE_SCHEDULER", "1") != "0":
+    if os.environ.get("PATTERN_ENGINE_SCHEDULER", "0") == "1":
         try:
             from app.db.models import AsyncSessionLocal as _PE_Session
             from app.pattern_engine.seed import upsert_seed_patterns
@@ -519,8 +520,8 @@ async def lifespan(app: FastAPI):
     # Market Story: option-chain snapshot collector on the 5-minute candle
     # grid, 09:15-15:30 IST (isolated, read-only subsystem — never places
     # orders). Server-side so the series is recorded whether or not anyone has
-    # the page open.
-    if os.environ.get("POSITIONING_SCHEDULER", "1") != "0":
+    # the page open. Stopped by default; set POSITIONING_SCHEDULER=1 to re-enable.
+    if os.environ.get("POSITIONING_SCHEDULER", "0") == "1":
         try:
             from app.positioning.scheduler import start_scheduler as _ps_start
             _ps_start()
@@ -682,6 +683,14 @@ try:
     app.include_router(_positioning_router)
 except Exception as _pos_err:  # pragma: no cover
     logger.warning("positioning routes not registered: %s", _pos_err)
+
+
+# ── Market events + top news (read-only, informational subsystem) ────────
+try:
+    from app.market_events.routes import register_routes as _register_me_routes
+    _register_me_routes(app)
+except Exception as _me_err:  # pragma: no cover
+    logger.warning("market_events routes not registered: %s", _me_err)
 
 
 # ── Market Overview ───────────────────────────────────────────────────────

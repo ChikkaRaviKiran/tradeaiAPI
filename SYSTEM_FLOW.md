@@ -541,6 +541,27 @@ self._log_event("ai", f"AI {ai_label} ({ai_confidence:.0f}%): {reason}")
 | `v2_stoploss_pct` | 15 | SL as % of entry |
 | `v2_quick_target_pct` | 25 | T1 as % of entry |
 
+### Optional Scanners & Subsystems (off by default)
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `MOVE_DET_SCANNER_ENABLED` | false | Move-Det bearish scanner (an already-open trade is still managed to exit) |
+| `MOVE_DET_BULL_SCANNER_ENABLED` | false | Move-Det bullish scanner |
+| `PDH_PDL_SCANNER_ENABLED` | false | PDH/PDL breakout scanner |
+| `POSITIONING_SCHEDULER` | 0 | Market Story 5-min option-chain collector (`1` to enable) |
+| `PATTERN_ENGINE_SCHEDULER` | 0 | Pattern Engine nightly stats job (`1` to enable) |
+
+ATM straddle strategy instances are unaffected by these flags.
+
+### Market Events & News (`GET /api/market-events`)
+
+Shown on the Cockpit home screen. Read-only; combines:
+- Curated RBI MPC, Union Budget and FOMC dates in `app/market_events/calendar.py` (update yearly) plus India CPI (12th of each month).
+- Optional extra events in `data/market_events_custom.json` (list of `{date, title, country, category, impact, time_ist, detail}`).
+- US high/medium-impact data from the ForexFactory weekly feed (current week only).
+- NIFTY 50 results from the NSE event calendar, and NSE trading holidays.
+- Top headlines from the RSS feeds in `app/data/rss_news.py`, ranked by keyword impact score (no LLM).
+
 ### Timing Constants
 
 | Constant | Value | Description |

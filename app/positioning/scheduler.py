@@ -13,7 +13,7 @@ schedulers. It writes to the same `chain_snapshots` table the read endpoints
 already serve, so the UI needs no change: open the page at any hour and the
 whole day is already there.
 
-Disable with POSITIONING_SCHEDULER=0.
+Off by default; enable with POSITIONING_SCHEDULER=1.
 
 WHY IT SLEEPS TO THE CLOCK AND NOT FOR A FIXED INTERVAL
 -------------------------------------------------------
