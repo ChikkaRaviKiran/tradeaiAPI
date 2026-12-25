@@ -578,6 +578,45 @@ class DhanClient:
                     return 0
         return 0
 
+    def resolve_index_future(self, underlying: str, exchange: str = "NFO") -> Optional[dict]:
+        """Nearest-expiry index future (FUTIDX) for ``underlying``.
+
+        Returns ``{"security_id", "trading_symbol", "expiry", "lot_size"}`` or None.
+        """
+        target_under = (underlying or "").upper().strip()
+        target_segment = _to_dhan_exchange_segment(exchange)
+        today = datetime.now(_IST).date()
+        best: Optional[tuple] = None
+        for row in self._load_scrip_master():
+            instr = self._row_get(row, "SEM_INSTRUMENT_NAME", "INSTRUMENT", "INSTRUMENT_TYPE").upper()
+            if instr != "FUTIDX":
+                continue
+            seg = self._row_get(row, "SEM_EXM_EXCH_ID", "EXCH_ID", "exchange_segment")
+            row_segment = {"NSE": "NSE_FNO", "BSE": "BSE_FNO"}.get(seg, "")
+            if row_segment != target_segment:
+                continue
+            under = self._row_get(row, "SM_SYMBOL_NAME", "UNDERLYING_SYMBOL", "SYMBOL_NAME").upper()
+            if under != target_under:
+                continue
+            expiry = self._parse_expiry(self._row_get(row, "SEM_EXPIRY_DATE", "SM_EXPIRY_DATE", "EXPIRY_DATE"))
+            if not expiry or expiry < today:
+                continue
+            if best is None or expiry < best[0]:
+                best = (expiry, row)
+        if best is None:
+            return None
+        expiry, row = best
+        try:
+            lot = int(float(self._row_get(row, "SEM_LOT_UNITS", "LOT_SIZE", "LOT_UNITS") or 0))
+        except ValueError:
+            lot = 0
+        return {
+            "security_id": self._row_get(row, "SEM_SMST_SECURITY_ID", "SECURITY_ID"),
+            "trading_symbol": self._row_get(row, "SEM_TRADING_SYMBOL", "SEM_CUSTOM_SYMBOL", "DISPLAY_NAME"),
+            "expiry": expiry,
+            "lot_size": lot,
+        }
+
     def resolve_option_lot_size(
         self,
         underlying: str,

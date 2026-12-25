@@ -693,6 +693,22 @@ except Exception as _me_err:  # pragma: no cover
     logger.warning("market_events routes not registered: %s", _me_err)
 
 
+# ── Vol strategies (Natenberg) — preview-first, guarded execution ─────────
+try:
+    from app.vol_strategies.routes import register_routes as _register_vs_routes
+    _register_vs_routes(app)
+except Exception as _vs_err:  # pragma: no cover
+    logger.warning("vol_strategies routes not registered: %s", _vs_err)
+
+
+# ── Volatility checklist (Home page; informational, not tied to any strategy) ──
+try:
+    from app.vol_concepts.routes import register_routes as _register_vc_routes
+    _register_vc_routes(app)
+except Exception as _vc_err:  # pragma: no cover
+    logger.warning("vol_concepts routes not registered: %s", _vc_err)
+
+
 # ── Market Overview ───────────────────────────────────────────────────────
 
 @app.get("/api/market/snapshot", response_model=MarketSnapshot)
