@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 from collections import deque
-from datetime import datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 from typing import Optional
 
 import pandas as pd
@@ -445,6 +445,8 @@ class Orchestrator:
         # RSS news polling (every 30 min during market hours)
         self._last_rss_fetch: Optional[datetime] = None
         self._last_eod_snapshot_date: Optional[str] = None
+        self._eod_closed_date: Optional[date] = None
+        self._eod_catchup_date: Optional[date] = None
 
         # ── Pipeline Activity Log ────────────────────────────────────
         # Ring buffer of pipeline events for dashboard visibility
@@ -959,8 +961,13 @@ class Orchestrator:
 
             # Pre-close: close open trades
             if PRE_CLOSE <= current_time < MARKET_CLOSE:
-                await self._close_all_trades()
-                await asyncio.sleep(60)
+                # ATM/strangle strategies follow their own exit_time (which
+                # may fall after 15:20), so keep enforcing it every tick.
+                await self._run_atl_session_exits()
+                if self._eod_closed_date != now_ist.date():
+                    await self._close_all_trades()
+                    self._eod_closed_date = now_ist.date()
+                await asyncio.sleep(LOOP_INTERVAL_SECONDS)
                 continue
 
             # Post-market: generate daily report + run strategy evaluation
@@ -976,6 +983,15 @@ class Orchestrator:
                 return
 
             # Outside market hours — wait
+            if (
+                current_time > dtime(16, 0)
+                and self._eod_catchup_date != now_ist.date()
+                and not is_market_holiday(now_ist.date())
+            ):
+                # Engine (re)started after the report window: still record
+                # today's broker snapshot so History isn't blank.
+                self._eod_catchup_date = now_ist.date()
+                await self._auto_capture_eod_snapshot(now_ist)
             logger.debug("Outside market hours (%s). Waiting...", current_time)
             await asyncio.sleep(60)
 
@@ -3703,6 +3719,27 @@ class Orchestrator:
                     # Daily SL counter — stop trading after 2 SL hits
                     self._daily_sl_hit[instrument.symbol] = self._daily_sl_hit.get(instrument.symbol, 0) + 1
 
+    async def _run_atl_session_exits(self) -> None:
+        """Flatten ATM/strangle legs whose exit_time has passed.
+
+        The analysis loop (which normally ticks the scanners) stops at
+        PRE_CLOSE, so without this an exit_time between 15:20 and 15:30
+        never fires.
+        """
+        scanners = list(self.strategy_registry.scanners.values())
+        if not scanners and self.atl_straddle_scanner is not None:
+            scanners = [self.atl_straddle_scanner]
+        for instrument in self._active_instruments:
+            df_today = self._df_today_cache.get(instrument.symbol)
+            for sc in scanners:
+                try:
+                    await sc.check_session_exit(df_today, instrument)
+                except Exception:
+                    logger.exception(
+                        "[ATL] session exit failed for instance %s (%s)",
+                        getattr(sc, "instance_id", "?"), instrument.symbol,
+                    )
+
     async def _close_all_trades(self) -> None:
         """Close all open trades at 15:20 (both V1 and V2)."""
         # Close Config P scanner trade first
@@ -3776,156 +3813,42 @@ class Orchestrator:
             logger.exception("Error generating daily report")
 
     async def _auto_capture_eod_snapshot(self, now_ist: Optional[datetime] = None) -> None:
-        """Capture broker EOD snapshot automatically once per day at/after 15:30 IST."""
+        """Capture broker EOD snapshots (every active account) once per day at/after 15:30 IST."""
         now_ist = now_ist or datetime.now(IST)
         target_date = now_ist.strftime("%Y-%m-%d")
         if self._last_eod_snapshot_date == target_date:
             return
-
-        account = (settings.trading_account or "angel").strip().lower()
-        account_name = account.upper()
-        broker = self._build_atl_broker() or self.broker
-
-        realised = 0.0
-        unrealised = 0.0
-        positions_count = 0
-        payload: list[dict] = []
-
         try:
-            cls_name = broker.__class__.__name__.lower()
+            from app.api.routes import capture_eod_snapshots
 
-            # Kite adapter
-            if cls_name.startswith("kite") and hasattr(broker, "_client"):
-                raw = broker._client.get_positions() or {}
-                net = raw.get("net", []) or []
-                payload = net
-                positions_count = len(net)
-                for p in net:
-                    realised += float(p.get("realised", 0) or p.get("realized", 0) or 0)
-                    unrealised += float(p.get("unrealised", 0) or p.get("unrealized", 0) or p.get("m2m", 0) or 0)
+            results = await capture_eod_snapshots()
+        except Exception:
+            logger.exception("Automatic EOD snapshot capture failed for %s", target_date)
+            return
 
-            # Dhan adapter
-            elif cls_name.startswith("dhan") and hasattr(broker, "_client"):
-                raw = broker._client.get_positions() or []
-                # Guard against silent auth failure: if the Dhan API returned
-                # an error status (e.g. DH-901 expired token), get_positions()
-                # yields [] AND populates ``last_error``. Writing zeros in that
-                # case would clobber a previously-good snapshot and hide the
-                # real problem from the History UI. Abort with an alert
-                # instead — a subsequent run (after token refresh) will fill it in.
-                last_err = getattr(broker._client, "last_error", None)
-                if not raw and last_err:
-                    err_code = last_err.get("code", "?")
-                    err_msg = last_err.get("message", "?")
-                    logger.error(
-                        "EOD snapshot ABORTED for %s (%s): Dhan API error %s - %s. "
-                        "Not overwriting existing snapshot with zeros. Refresh Dhan token.",
-                        target_date, account_name, err_code, err_msg,
-                    )
-                    try:
-                        from app.alerts.alert_manager import AlertManager
-                        am = AlertManager()
-                        await am.telegram.send(
-                            f"\u26a0\ufe0f TradeAI EOD snapshot SKIPPED for {target_date} "
-                            f"({account_name}): Dhan auth failure "
-                            f"[{err_code}] {err_msg}. Refresh the access token "
-                            f"in Settings and re-run the manual capture."
-                        )
-                    except Exception:
-                        logger.debug("EOD auth-failure alert send failed", exc_info=True)
-                    # Mark this date as "attempted" so we don't retry repeatedly
-                    # within the same minute, but leave off the ``if
-                    # self._last_eod_snapshot_date == target_date`` short-circuit
-                    # on tomorrow's run by only setting it after successful writes.
-                    return
-                payload = raw
-                positions_count = len(raw)
-                for p in raw:
-                    realised += float(p.get("realizedProfit", 0) or p.get("realised", 0) or 0)
-                    unrealised += float(p.get("unrealizedProfit", 0) or p.get("unrealised", 0) or 0)
-
-            # Angel (or fallback)
-            else:
-                raw = []
-                try:
-                    resp = broker.client._smart_api.position()  # noqa: SLF001
-                    raw = (resp or {}).get("data") or []
-                except Exception:
-                    logger.exception("EOD snapshot: angel position fetch failed")
-                payload = raw
-                positions_count = len(raw)
-                for p in raw:
-                    pnl = float(p.get("pnl", 0) or 0)
-                    r = float(p.get("realised", 0) or p.get("realized", 0) or 0)
-                    realised += r
-                    unrealised += float(p.get("unrealised", 0) or p.get("unrealized", pnl - r) or 0)
-
-            # Fallback when raw payload isn't available
-            if not payload:
-                basic_positions = await asyncio.to_thread(broker.get_positions)
-                payload = [
-                    {
-                        "trading_symbol": p.trading_symbol,
-                        "exchange": p.exchange,
-                        "quantity": p.quantity,
-                        "average_price": p.average_price,
-                        "ltp": p.ltp,
-                        "pnl": p.pnl,
-                        "product_type": p.product_type,
-                    }
-                    for p in basic_positions
-                ]
-                positions_count = len(payload)
-                unrealised = float(sum(float(p.pnl or 0) for p in basic_positions))
-
-            broker_pnl = float(realised + unrealised)
-
-            from sqlalchemy import select
-            from app.db.models import AsyncSessionLocal, BrokerEODSnapshot
-
-            async with AsyncSessionLocal() as session:
-                async with session.begin():
-                    existing = (
-                        await session.execute(
-                            select(BrokerEODSnapshot)
-                            .where(
-                                BrokerEODSnapshot.date == target_date,
-                                BrokerEODSnapshot.account_name == account_name,
-                            )
-                            .order_by(BrokerEODSnapshot.id.desc())
-                            .limit(1)
-                        )
-                    ).scalar_one_or_none()
-
-                    if existing:
-                        existing.broker_pnl = broker_pnl
-                        existing.realised = float(realised)
-                        existing.unrealised = float(unrealised)
-                        existing.positions_count = int(positions_count)
-                        existing.payload_json = json.dumps(payload)
-                    else:
-                        session.add(
-                            BrokerEODSnapshot(
-                                date=target_date,
-                                account_name=account_name,
-                                broker_pnl=broker_pnl,
-                                realised=float(realised),
-                                unrealised=float(unrealised),
-                                positions_count=int(positions_count),
-                                payload_json=json.dumps(payload),
-                            )
-                        )
-
-            self._last_eod_snapshot_date = target_date
+        failed = [r for r in results if r.get("error")]
+        captured = [r for r in results if not r.get("error")]
+        for r in captured:
             logger.info(
                 "EOD snapshot captured automatically (%s, %s): pnl=%.2f positions=%d",
                 target_date,
-                account_name,
-                broker_pnl,
-                positions_count,
+                r["account_name"],
+                float((r.get("broker_day_pnl") or {}).get("total", 0.0) or 0.0),
+                int(r.get("positions_count", 0) or 0),
             )
-        except Exception:
-            logger.exception("Automatic EOD snapshot capture failed for %s", target_date)
+        if failed:
+            try:
+                lines = "\n".join(f"{r['account_name']}: {r['error']}" for r in failed)
+                await self.alert_manager.telegram.send(
+                    f"\u26a0\ufe0f TradeAI EOD snapshot SKIPPED for {target_date}:\n{lines}\n"
+                    f"Refresh the broker token in Settings and re-run the manual capture."
+                )
+            except Exception:
+                logger.debug("EOD snapshot failure alert send failed", exc_info=True)
+        # Only mark the day done once every account was captured so a later
+        # pass (or manual capture) can fill in accounts that failed.
+        if captured and not failed:
+            self._last_eod_snapshot_date = target_date
 
     async def _run_premarket_evaluation(self) -> None:
         """Run strategy evaluation before market open to auto-select instruments.

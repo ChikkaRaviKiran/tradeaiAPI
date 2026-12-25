@@ -226,7 +226,12 @@ class KiteBroker(BaseBroker):
         return OrderResponse(order_id=order_id, status=OrderStatus.PENDING)
 
     def get_positions(self) -> list[Position]:
-        if settings.paper_trading or not self._client:
+        # Set on a failed query so callers can tell "flat" from "unknown".
+        self.last_error = None
+        if settings.paper_trading:
+            return []
+        if not self._client:
+            self.last_error = {"code": "NO_CLIENT", "message": "Kite client not initialised"}
             return []
         try:
             raw = self._client.get_positions() or {}
@@ -246,7 +251,8 @@ class KiteBroker(BaseBroker):
                     product_type=p.get("product", ""),
                 ))
             return out
-        except Exception:
+        except Exception as exc:
+            self.last_error = {"code": "SDK_EXCEPTION", "message": str(exc)}
             logger.exception("Kite positions query failed")
             return []
 

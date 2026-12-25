@@ -145,6 +145,9 @@ def invalidate_settings_cache() -> None:
 _instance_cache_lock = threading.Lock()
 _instance_cache_data: dict[int, dict[str, Any]] = {}
 _instance_cache_expires: dict[int, float] = {}
+# Last successfully loaded settings per instance; survives cache invalidation.
+_instance_last_good: dict[int, dict[str, Any]] = {}
+_LOAD_FAILED = object()
 
 
 def make_instance_settings_loader(instance_id: int):
@@ -156,9 +159,10 @@ def make_instance_settings_loader(instance_id: int):
     singleton path so parallel scanners don't each open a DB connection
     every cycle.
 
-    If the row is missing or the DB is unreachable, the loader returns
-    built-in defaults with ``enabled=False`` so the scanner idles
-    quietly instead of crashing.
+    If the DB is unreachable the last successfully loaded settings are
+    reused; a missing row reuses them with ``enabled=False``. With no
+    prior load, built-in defaults with ``enabled=False`` are returned so
+    the scanner idles quietly instead of crashing.
     """
     inst_id = int(instance_id)
 
@@ -172,9 +176,14 @@ def make_instance_settings_loader(instance_id: int):
                     return dict(cached)
 
         snap = _load_instance_from_db_sync(inst_id)
-        if snap is None:
-            out = dict(ATL_SETTINGS_DEFAULTS)
-            out["enabled"] = False
+        if snap is None or snap is _LOAD_FAILED:
+            # Keep the last known index / exit_time so a transient DB error
+            # (or a deleted row) never makes a scanner holding legs skip
+            # its exit. A deleted row is treated as disabled.
+            last = _instance_last_good.get(inst_id)
+            out = dict(last) if last is not None else dict(ATL_SETTINGS_DEFAULTS)
+            if snap is None or last is None:
+                out["enabled"] = False
             with _instance_cache_lock:
                 _instance_cache_data[inst_id] = out
                 _instance_cache_expires[inst_id] = time.monotonic() + _DB_SNAPSHOT_TTL_S
@@ -186,13 +195,17 @@ def make_instance_settings_loader(instance_id: int):
         with _instance_cache_lock:
             _instance_cache_data[inst_id] = normalized
             _instance_cache_expires[inst_id] = time.monotonic() + _DB_SNAPSHOT_TTL_S
+            _instance_last_good[inst_id] = dict(normalized)
         return dict(normalized)
 
     return _loader
 
 
-def _load_instance_from_db_sync(instance_id: int) -> dict[str, Any] | None:
+def _load_instance_from_db_sync(instance_id: int) -> Any:
     """Fetch a specific StrategyInstance row → ATL settings dict.
+
+    Returns ``None`` when the row does not exist and ``_LOAD_FAILED`` when
+    the DB could not be queried.
 
     Uses a plain sync SQLAlchemy engine (built from the app's async
     URL with ``+asyncpg`` stripped) so it works from inside the scanner's
@@ -283,7 +296,7 @@ def _load_instance_from_db_sync(instance_id: int) -> dict[str, Any] | None:
         logger.warning(
             "Per-instance settings load failed for id=%s", instance_id, exc_info=True,
         )
-        return None
+        return _LOAD_FAILED
 
 
 def _load_from_db_cached() -> dict[str, Any] | None:

@@ -64,7 +64,7 @@ class InstrumentConfig:
         NFO weekly (NIFTY/BANKNIFTY/...): PREFIX + DDMMMYY + STRIKE + CE/PE
             e.g. NIFTY12MAY2622500CE
         BFO weekly (SENSEX/BANKEX): PREFIX + YY + M + DD + STRIKE + CE/PE
-            (M = month with NO leading zero) e.g. SENSEX2650777800CE
+            (M = 1-9, O, N, D) e.g. SENSEX26D0383100CE
         BFO monthly: PREFIX + YYMMM + STRIKE + CE/PE  e.g. SENSEX26JUN66200PE
 
         The caller normally passes `expiry` already in DDMMMYY (the format
@@ -76,19 +76,8 @@ class InstrumentConfig:
             try:
                 from datetime import datetime as _dt
                 d = _dt.strptime(expiry, "%d%b%y").date()
-                # Detect monthly (last Tuesday-ish of month) vs weekly. Monthly
-                # SENSEX symbols use YYMMM (e.g. 26JUN). Weekly SENSEX uses
-                # YY+M+DD with no leading-zero month. We treat any contract
-                # whose date is in the *last 7 days* of its month as monthly.
-                from calendar import monthrange
-                last_day = monthrange(d.year, d.month)[1]
-                is_monthly = (last_day - d.day) < 7
-                if is_monthly:
-                    exp_str = f"{d.strftime('%y')}{d.strftime('%b').upper()}"
-                else:
-                    exp_str = f"{d.strftime('%y')}{d.month}{d.strftime('%d')}"
-                return f"{prefix}{exp_str}{int(strike)}{option_type}"
-            except Exception:
+                return f"{prefix}{self.format_expiry(d)}{int(strike)}{option_type}"
+            except ValueError:
                 # Fall through to default formatting on parse failure
                 pass
         return f"{prefix}{expiry}{int(strike)}{option_type}"
@@ -102,10 +91,16 @@ class InstrumentConfig:
         """Format expiry date into the symbol string used by the exchange.
 
         NFO (NIFTY etc):  DDMMMYY   e.g. 09APR26
-        BFO (SENSEX):     YY + M (no leading zero) + DD   e.g. 26409
+        BFO weekly:       YY + M (1-9, O, N, D) + DD   e.g. 26D03
+        BFO monthly:      YY + MMM                       e.g. 26DEC
         """
         if self.option_exchange == Exchange.BFO:
-            return f"{expiry_date.strftime('%y')}{expiry_date.month}{expiry_date.strftime('%d')}"
+            from calendar import monthrange
+            last_day = monthrange(expiry_date.year, expiry_date.month)[1]
+            if last_day - expiry_date.day < 7:
+                return expiry_date.strftime("%y%b").upper()
+            month_code = "123456789OND"[expiry_date.month - 1]
+            return f"{expiry_date.strftime('%y')}{month_code}{expiry_date.strftime('%d')}"
         return expiry_date.strftime("%d%b%y").upper()
 
 

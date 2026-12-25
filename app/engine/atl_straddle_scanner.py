@@ -18,7 +18,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time as dtime
 from typing import Any, Callable, Optional
 
 import pandas as pd
@@ -42,6 +42,42 @@ logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 ORDER_POLL_RETRIES = 8
 ORDER_POLL_DELAY_SECONDS = 1.0
+# Exchange closes at 15:30; an exit_time at/after this is clamped so legs
+# are always flattened while orders can still fill.
+LAST_EXIT_TIME = dtime(15, 29)
+# Exit attempts (one per engine tick) before giving up and alerting.
+MAX_EXIT_ATTEMPTS = 10
+
+
+def _option_type_from_symbol(sym: str) -> Optional[str]:
+    """Return 'CE'/'PE' for any broker symbol format (Angel, Kite, Dhan)."""
+    s = (sym or "").upper()
+    if re.search(r"(?:^|[^A-Z])CALL(?:$|[^A-Z])", s) or re.search(r"CE(?:$|[^A-Z0-9])", s):
+        return "CE"
+    if re.search(r"(?:^|[^A-Z])PUT(?:$|[^A-Z])", s) or re.search(r"PE(?:$|[^A-Z0-9])", s):
+        return "PE"
+    return None
+
+
+def _strike_candidates(sym: str) -> set[int]:
+    """Possible strike values embedded in a broker option symbol.
+
+    Dhan (``NIFTY-Dec2026-24000-CE``) and Kite monthly
+    (``NIFTY26DEC24000CE``) keep the strike as its own digit run. AngelOne
+    (``NIFTY19MAY2624100CE``: YY glued to strike) and Kite weekly
+    (``NIFTY2612124000CE``: YYMDD glued to strike) do not, so the trailing
+    digit run is also tried with those date prefixes stripped.
+    """
+    s = (sym or "").upper()
+    out = {int(x) for x in re.findall(r"\d+", s) if len(x) >= 3 and not x.startswith("0")}
+    m = re.search(r"(\d+)\s*(?:CE|PE)$", s)
+    if m:
+        run = m.group(1)
+        for skip in (2, 5):
+            tail = run[skip:]
+            if len(tail) >= 3 and not tail.startswith("0"):
+                out.add(int(tail))
+    return out
 
 # Built-in per-instrument minimum drift floors for smart-mode reforms
 # (when settings `smart_min_drift_<index>` is 0). Chosen so we only ever
@@ -152,6 +188,12 @@ class ATLState:
     done_for_day: bool = False
     halted: bool = False           # circuit-breaker tripped
     halt_reason: str = ""          # human-readable reason for the halt
+    # Set when the user closes some (not all) legs from the Positions page:
+    # no further adjustments, remaining legs are just closed at exit_time.
+    manual_hold: bool = False
+    # Reason of a force-close that could not flatten every leg yet; the
+    # next cycle retries it until the legs are closed.
+    pending_exit_reason: str = ""
 
 
 class ATLStraddleScanner:
@@ -214,6 +256,8 @@ class ATLStraddleScanner:
         # fed by the orchestrator each cycle and used only when
         # strike_mode=MAXPAIN.
         self._last_max_pain: Optional[float] = None
+        # Consecutive force-close attempts that left legs open. Transient.
+        self._exit_failures: int = 0
         # Recover prior intraday state from disk if it's from today.
         self._load_state_from_disk()
 
@@ -229,6 +273,7 @@ class ATLStraddleScanner:
         self._last_legs_changed_at = None
         self._last_reform_at = None
         self._last_max_pain = None
+        self._exit_failures = 0
         self._save_state_to_disk()
 
     # ── State persistence ────────────────────────────────────────────
@@ -281,6 +326,8 @@ class ATLStraddleScanner:
                     "done_for_day": self._state.done_for_day,
                     "halted": self._state.halted,
                     "halt_reason": self._state.halt_reason,
+                    "manual_hold": self._state.manual_hold,
+                    "pending_exit_reason": self._state.pending_exit_reason,
                 },
                 "events": self._events[-200:],
                 "last_done_signature": self._last_done_signature,
@@ -330,6 +377,8 @@ class ATLStraddleScanner:
                 done_for_day=bool(st.get("done_for_day", False)),
                 halted=bool(st.get("halted", False)),
                 halt_reason=str(st.get("halt_reason", "")),
+                manual_hold=bool(st.get("manual_hold", False)),
+                pending_exit_reason=str(st.get("pending_exit_reason", "") or ""),
             )
             self._events = list(payload.get("events") or [])
             self._last_done_signature = str(payload.get("last_done_signature") or "")
@@ -362,8 +411,40 @@ class ATLStraddleScanner:
         self._state.halt_reason = ""
         self._state.phase = "IDLE"
         self._state.entered = False
+        self._state.manual_hold = False
+        self._state.pending_exit_reason = ""
         self._last_done_signature = self._settings_signature()
         self._record_event("complete", reason)
+
+    def _exit_hhmm(self) -> tuple[int, int]:
+        try:
+            h, m = [int(x) for x in str(self._settings.get("exit_time", "15:15")).split(":")]
+            return h, m
+        except Exception:
+            return 15, 15
+
+    def _session_exit_due(self, now: datetime) -> bool:
+        exit_h, exit_m = self._exit_hhmm()
+        try:
+            cutoff = dtime(exit_h, exit_m)
+        except ValueError:
+            cutoff = dtime(15, 15)
+        return now.time() >= min(cutoff, LAST_EXIT_TIME)
+
+    async def check_session_exit(self, df_today: Optional[pd.DataFrame], instrument: InstrumentConfig) -> bool:
+        """Flatten open legs once exit_time has passed.
+
+        Used by the orchestrator after the main analysis loop stops ticking
+        scanners (15:20 pre-close window) so exit times after 15:20 still
+        fire. Returns True when a close was attempted.
+        """
+        self._settings = self._settings_loader()
+        if instrument.symbol != self._settings.get("index", "NIFTY"):
+            return False
+        if not self.is_in_trade() or not self._session_exit_due(datetime.now(IST)):
+            return False
+        await self.force_close(df_today, instrument, reason="session_exit_time")
+        return True
 
     def _is_live(self) -> bool:
         """True only when global mode is LIVE AND the strategy's execution
@@ -499,6 +580,8 @@ class ATLStraddleScanner:
             "done_for_day": st.done_for_day,
             "halted": st.halted,
             "halt_reason": st.halt_reason,
+            "manual_hold": st.manual_hold,
+            "pending_exit_reason": st.pending_exit_reason,
             "index": self._settings.get("index", "NIFTY"),
             "trading_day": self._settings.get("trading_day", "Daily"),
             "expiry": self._expiry,
@@ -673,6 +756,8 @@ class ATLStraddleScanner:
                 self._state.is_first_straddle = True
                 self._state.roll_count = 0
                 self._state.reform_count = 0
+                self._state.manual_hold = False
+                self._state.pending_exit_reason = ""
                 self._diag_last.clear()
                 reason = (
                     f"Settings changed and entry_time moved to future — "
@@ -686,6 +771,17 @@ class ATLStraddleScanner:
                 )
                 logger.info("[ATL] Re-armed: %s", reason)
                 self._record_event("rearm", reason)
+
+        # Exits run before the enabled / trading-day gates: a strategy that
+        # was disabled (or whose settings failed to load) while holding
+        # legs must still be flattened at exit_time.
+        if self.is_in_trade() and instrument.symbol == self._settings.get("index", "NIFTY"):
+            if self._session_exit_due(now):
+                await self.force_close(df_today, instrument, reason="session_exit_time")
+                return
+            if self._state.pending_exit_reason:
+                await self.force_close(df_today, instrument, reason=self._state.pending_exit_reason)
+                return
 
         if not self._settings.get("enabled", False):
             self._record_diag(
@@ -728,8 +824,7 @@ class ATLStraddleScanner:
             entry_h, entry_m = 9, 20
             exit_h, exit_m = 15, 15
 
-        session_exit_time = datetime(now.year, now.month, now.day, exit_h, exit_m, tzinfo=IST).time()
-        if now.time() >= session_exit_time:
+        if self._session_exit_due(now):
             if self.is_in_trade():
                 await self.force_close(df_today, instrument, reason="session_exit_time")
                 return
@@ -1055,6 +1150,13 @@ class ATLStraddleScanner:
                 self._state.pe.premium = float(pe_q.get("ltp", 0) or self._state.pe.premium)
 
         if not self._state.ce or not self._state.pe:
+            return
+
+        if self._state.manual_hold:
+            self._record_diag(
+                "manual_hold",
+                "Legs were partly closed manually; holding remaining legs until exit_time (no adjustments)",
+            )
             return
 
         # STRANGLE phase logic
@@ -1492,14 +1594,38 @@ class ATLStraddleScanner:
         if not self.is_in_trade():
             return
         spot = float(df_today.iloc[-1]["close"]) if df_today is not None and not df_today.empty else 0.0
-        # Close active short legs first.
-        await self._close_current_shorts(instrument, reason=reason)
-        if self._settings.get("hedge_mode", "none") != "none" and (self._state.hedge_ce or self._state.hedge_pe):
-            await self._close_hedges(instrument, reason=reason)
+        hedge_ce_strike = int(self._state.hedge_ce.strike) if self._state.hedge_ce else None
+        hedge_pe_strike = int(self._state.hedge_pe.strike) if self._state.hedge_pe else None
+        failed = await self._exit_open_legs(instrument, reason)
+        if failed:
+            # Never mark the day complete while legs are still open at the
+            # broker — retry on the next cycle instead.
+            self._exit_failures += 1
+            self._state.pending_exit_reason = reason
+            msg = (
+                f"{reason}: could not close {', '.join(failed)} "
+                f"(attempt {self._exit_failures}/{MAX_EXIT_ATTEMPTS})"
+            )
+            logger.error("[ATL] %s", msg)
+            self._record_event("exit_failed", msg)
+            if self._exit_failures < MAX_EXIT_ATTEMPTS:
+                self._save_state_to_disk()
+                if self._exit_failures == 1:
+                    await self.alert_manager.telegram.send(
+                        f"⚠️ ATL EXIT FAILED ({self._mode_label()})\n{msg}\nRetrying every cycle."
+                    )
+                return
+            await self.alert_manager.telegram.send(
+                f"🚨 ATL EXIT GAVE UP ({self._mode_label()})\n{msg}\n"
+                f"Close these positions manually at the broker NOW."
+            )
+        self._exit_failures = 0
+        self._state.pending_exit_reason = ""
+        if hedge_ce_strike is not None or hedge_pe_strike is not None:
             await self.alert_manager.telegram.send(
                 f"🛡️ ATL Hedge Close ({self._mode_label()})\n"
-                f"BUY hedges exit: CE {int(self._state.hedge_ce.strike) if self._state.hedge_ce else '-'} / "
-                f"PE {int(self._state.hedge_pe.strike) if self._state.hedge_pe else '-'}"
+                f"BUY hedges exit: CE {hedge_ce_strike if hedge_ce_strike is not None else '-'} / "
+                f"PE {hedge_pe_strike if hedge_pe_strike is not None else '-'}"
             )
         self._state.phase = "IDLE"
         self._state.hedge_ce = None
@@ -1512,6 +1638,84 @@ class ATLStraddleScanner:
         await self.alert_manager.telegram.send(
             f"🔔 ATL Force Close\nIndex: {instrument.symbol}\nSpot: {spot:.2f}\nReason: {reason}"
         )
+
+    async def _exit_open_legs(self, instrument: InstrumentConfig, reason: str) -> list[str]:
+        """Close every tracked leg, clearing each one from state once closed.
+
+        Short legs are bought back before hedges are sold so the account is
+        never left with naked shorts. Returns labels of legs still open.
+        """
+        short_lots = int(self._settings.get("lots", 1) or 1)
+        hedge_lots = int(self._settings.get("hedge_lots", 0) or 0) or short_lots
+        open_legs = await self._broker_open_strike_legs()
+        failed: list[str] = []
+        for attr, side, lots, label in (
+            ("ce", "BUY", short_lots, "CE"),
+            ("pe", "BUY", short_lots, "PE"),
+            ("hedge_ce", "SELL", hedge_lots, "HEDGE CE"),
+            ("hedge_pe", "SELL", hedge_lots, "HEDGE PE"),
+        ):
+            leg = getattr(self._state, attr)
+            if leg is None:
+                continue
+            if attr.startswith("hedge") and failed:
+                # A short is still open — keep its hedge.
+                failed.append(f"{label} {leg.symbol} (held: short still open)")
+                continue
+            key = (int(round(leg.strike)), leg.option_type or label[-2:])
+            if open_legs is not None and key not in open_legs:
+                logger.info(
+                    "[ATL] Skipping %s close (%s): broker shows no open position. reason=%s",
+                    label, leg.symbol, reason,
+                )
+                self._record_event("exit_skipped", f"{label} {leg.symbol} not held at broker")
+                setattr(self._state, attr, None)
+                continue
+            if await self._place_leg_order(instrument, leg, side, lots, reason):
+                setattr(self._state, attr, None)
+            else:
+                failed.append(f"{label} {leg.symbol}")
+        return failed
+
+    def apply_manual_exit(self, symbols: list[str]) -> list[str]:
+        """Drop legs the user closed from the Positions page.
+
+        ``symbols`` are broker-format trading symbols. If every leg is gone
+        the strategy completes for the day; otherwise the remaining legs are
+        held without adjustments and still closed at exit_time.
+        Returns labels of the legs that were cleared.
+        """
+        index = str(self._settings.get("index", "NIFTY") or "NIFTY").upper()
+        parsed = [
+            (_option_type_from_symbol(s), _strike_candidates(s))
+            for s in symbols
+            if s and str(s).upper().replace(" ", "").startswith(index)
+        ]
+        cleared: list[str] = []
+        for attr, label in (("ce", "CE"), ("pe", "PE"), ("hedge_ce", "HEDGE CE"), ("hedge_pe", "HEDGE PE")):
+            leg = getattr(self._state, attr)
+            if leg is None:
+                continue
+            strike = int(round(leg.strike))
+            if any(opt == leg.option_type and strike in cands for opt, cands in parsed):
+                setattr(self._state, attr, None)
+                cleared.append(f"{label} {strike}")
+        if not cleared:
+            return cleared
+        remaining = any(
+            getattr(self._state, a) is not None for a in ("ce", "pe", "hedge_ce", "hedge_pe")
+        )
+        if remaining:
+            self._state.manual_hold = True
+            self._record_event(
+                "manual_partial_exit",
+                f"Closed from Positions page: {', '.join(cleared)}. "
+                f"Remaining legs held until exit_time.",
+            )
+        else:
+            self._complete_for_day(f"All legs closed from Positions page ({', '.join(cleared)})")
+        self._save_state_to_disk()
+        return cleared
 
     async def _ensure_hedges(self, instrument: InstrumentConfig, ref_strike: float) -> None:
         """Initialize protective hedges once per day using target premium matching."""
@@ -2153,16 +2357,39 @@ class ATLStraddleScanner:
         Returns ``None`` when the broker can't be queried so the caller
         falls back to the safe behaviour (assume legs are present).
         """
+        # Simulated legs never exist at the broker; an empty positions list
+        # here would otherwise read as "closed manually".
+        if not self._is_live():
+            return None
         broker = self._resolve_broker()
         if broker is None:
             return None
         get_positions = getattr(broker, "get_positions", None)
         if not callable(get_positions):
             return None
+
+        def _query_failed() -> bool:
+            # Adapters swallow API errors and return []; they record them in
+            # ``last_error`` (on the broker, or on the Dhan client).
+            if getattr(broker, "last_error", None):
+                return True
+            client = getattr(broker, "_client", None)
+            if broker.__class__.__name__.lower().startswith("dhan") and client is None:
+                return True
+            return bool(getattr(client, "last_error", None))
+
         try:
             positions = await asyncio.to_thread(get_positions)
+            if not positions and not _query_failed():
+                # One retry: an empty book while we hold legs is usually a
+                # transient API glitch rather than a manual close.
+                await asyncio.sleep(1.0)
+                positions = await asyncio.to_thread(get_positions)
         except Exception:
             logger.exception("[ATL] Could not query broker positions for manual-exit detector")
+            return None
+        if not positions and _query_failed():
+            logger.warning("[ATL] Broker positions query failed; treating open legs as unknown")
             return None
         out: set[tuple[int, str]] = set()
         for p in positions or []:
@@ -2186,24 +2413,11 @@ class ATLStraddleScanner:
                 )
             if not sym or qty == 0:
                 continue
-            s = sym.upper()
-            # Option type: any of CE, PE, CALL, PUT (case-insensitive,
-            # punctuation-tolerant).
-            if re.search(r"(?:^|[^A-Z])CALL(?:$|[^A-Z])", s) or re.search(r"CE(?:$|[^A-Z0-9])", s):
-                opt = "CE"
-            elif re.search(r"(?:^|[^A-Z])PUT(?:$|[^A-Z])", s) or re.search(r"PE(?:$|[^A-Z0-9])", s):
-                opt = "PE"
-            else:
+            opt = _option_type_from_symbol(sym)
+            if opt is None:
                 continue
-            # Strike: pick the largest plausible integer in the symbol.
-            # Plausible = at least 3 digits long (covers MIDCPNIFTY 8000
-            # → BANKNIFTY 95000). Year (2-digit) and day-of-month (1-2
-            # digit) tokens are too short and naturally fall out.
-            nums = [int(x) for x in re.findall(r"\d+", s) if len(x) >= 3]
-            if not nums:
-                continue
-            strike = max(nums)
-            out.add((strike, opt))
+            for strike in _strike_candidates(sym):
+                out.add((strike, opt))
         return out
 
     async def _close_current_shorts(self, instrument: InstrumentConfig, reason: str) -> bool:

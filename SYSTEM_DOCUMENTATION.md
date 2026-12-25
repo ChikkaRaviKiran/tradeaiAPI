@@ -58,6 +58,20 @@ step falls back to the instrument's exchange step and logs an override diagnosti
 Static legs remain held until exit; changing the interval does not immediately
 replace an existing position.
 
+### ATM/ATL exit time and manual exits
+
+- Open legs are closed at the strategy's **Exit Time** even if the strategy was
+  disabled/deleted mid-trade; exit times after 15:20 are still enforced during the
+  pre-close window, and anything at/after 15:29 is clamped to 15:29.
+- Short legs are bought back before hedges are sold. A leg that fails to close
+  stays tracked and is retried every cycle (up to 10 attempts, with Telegram
+  alerts); hedges are kept while any short is still open.
+- Closing legs from the Positions page only affects strategies bound to that
+  account. A partial exit holds the remaining legs (no further adjustments) and
+  still closes them at Exit Time; exiting every leg completes the strategy for the day.
+- The History calendar uses one EOD broker snapshot per active account per day,
+  captured automatically at 15:30 (or on the next engine run after 16:00).
+
 | # | Strategy | Core Concept | Key Book |
 |---|----------|-------------|----------|
 | 1 | **ORB** | Breakout above/below 09:15-09:30 range | Crabel, Fisher |

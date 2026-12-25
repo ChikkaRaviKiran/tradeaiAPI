@@ -183,11 +183,20 @@ class AngelOneBroker(BaseBroker):
         return OrderResponse(order_id=order_id, status=OrderStatus.PENDING)
 
     def get_positions(self) -> list[Position]:
+        # Set on a failed query so callers can tell "flat" from "unknown".
+        self.last_error = None
         if settings.paper_trading:
             return []
         self.client.ensure_authenticated()
         try:
             resp = self.client._smart_api.position()
+            if not isinstance(resp, dict) or resp.get("status") is False:
+                self.last_error = {
+                    "code": str((resp or {}).get("errorcode", "") if isinstance(resp, dict) else ""),
+                    "message": str((resp or {}).get("message", "no response") if isinstance(resp, dict) else "no response"),
+                }
+                logger.error("Position query failed: %s", self.last_error)
+                return []
             positions = []
             if resp and resp.get("data"):
                 for p in resp["data"]:
@@ -201,7 +210,8 @@ class AngelOneBroker(BaseBroker):
                         product_type=p.get("producttype", ""),
                     ))
             return positions
-        except Exception:
+        except Exception as exc:
+            self.last_error = {"code": "SDK_EXCEPTION", "message": str(exc)}
             logger.exception("Position query error")
             return []
 

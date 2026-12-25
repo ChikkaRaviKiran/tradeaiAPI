@@ -353,17 +353,53 @@ def _mark_scanners_completed_for_today(reason: str = "manual_user_exit") -> None
         except Exception:
             logger.exception("Failed to mark PDH/PDL complete after manual exit")
 
-    atl = getattr(orch, "atl_straddle_scanner", None)
-    if atl is not None:
+
+def _apply_manual_exit_to_atl_scanners(
+    exited_by_account: dict[int, list[str]], single_account: bool = False,
+) -> None:
+    """Tell ATM/strangle scanners which of their legs the user just closed.
+
+    Only scanners bound to the exited account are touched, and only the
+    matching legs are dropped: a partial exit keeps the strategy holding
+    the remaining legs (still closed at exit_time); exiting every leg
+    completes it for the day.
+    """
+    orch = _state.get("orchestrator")
+    if orch is None or not exited_by_account:
+        return
+    registry = getattr(orch, "strategy_registry", None)
+    scanners: list[tuple[Any, Optional[int]]] = []
+    if registry is not None and registry.scanners:
+        for iid, sc in registry.scanners.items():
+            scanners.append((sc, registry.account_id_for(iid)))
+    else:
+        legacy = getattr(orch, "atl_straddle_scanner", None)
+        if legacy is not None:
+            scanners.append((legacy, None))
+
+    for sc, account_id in scanners:
+        if account_id is None:
+            # Unbound (env-broker) scanner: only safe to attribute exits
+            # when there is a single broker account.
+            if not single_account:
+                continue
+            symbols = [s for syms in exited_by_account.values() for s in syms]
+        else:
+            symbols = exited_by_account.get(int(account_id), [])
+        if not symbols:
+            continue
         try:
-            st = getattr(atl, "_state", None)  # noqa: SLF001
-            if st is not None:
-                st.done_for_day = True
-                st.halted = False
-                st.halt_reason = reason
-                st.last_event = f"manual_exit:{reason}"
+            cleared = sc.apply_manual_exit(symbols)
+            if cleared:
+                logger.info(
+                    "Manual exit: instance %s cleared legs %s",
+                    getattr(sc, "instance_id", None), cleared,
+                )
         except Exception:
-            logger.exception("Failed to mark ATM complete after manual exit")
+            logger.exception(
+                "Failed to apply manual exit to ATM instance %s",
+                getattr(sc, "instance_id", None),
+            )
 
 
 def _rearm_scanners_for_today() -> None:
@@ -1290,7 +1326,7 @@ async def exit_broker_positions(body: dict):
     the correct account's broker without re-resolving the display
     trading symbol.
     """
-    from app.execution.broker_base import OrderRequest, OrderSide, OrderType
+    from app.execution.broker_base import OrderRequest, OrderSide, OrderStatus, OrderType
 
     items = (body or {}).get("positions") or []
     if not isinstance(items, list) or not items:
@@ -1303,8 +1339,19 @@ async def exit_broker_positions(body: dict):
 
     results: list[dict] = []
     used_accounts: set[int] = set()
+    exited_by_account: dict[int, list[str]] = {}
+    # Accounts where buying back a short failed: their long legs (hedges)
+    # are not sold, otherwise the remaining short would become naked.
+    short_exit_failed: set[int] = set()
 
-    for p in items:
+    # Buy back shorts (net_qty < 0) before selling longs so hedged
+    # positions stay margin-covered throughout an "exit all".
+    ordered = sorted(
+        (p for p in items if isinstance(p, dict)),
+        key=lambda p: 0 if _safe_int(p.get("net_qty"), 0) < 0 else 1,
+    )
+
+    for p in ordered:
         qty = abs(_safe_int(p.get("net_qty"), 0))
         if qty <= 0:
             continue
@@ -1327,6 +1374,19 @@ async def exit_broker_positions(body: dict):
                 continue
         broker = entry["broker"]
         side = OrderSide.SELL if _safe_int(p.get("net_qty"), 0) > 0 else OrderSide.BUY
+        if side == OrderSide.SELL and account_id in short_exit_failed:
+            results.append({
+                "account_id": account_id,
+                "account_name": entry["account_name"],
+                "tradingsymbol": str(p.get("tradingsymbol", "") or ""),
+                "quantity": qty,
+                "side": side.value,
+                "ok": False,
+                "order_id": "",
+                "message": "Skipped: a short leg on this account failed to exit; "
+                           "long leg kept so the short stays hedged",
+            })
+            continue
         symbol_token = str(p.get("symboltoken", "") or "")
         req = OrderRequest(
             instrument=None,
@@ -1344,10 +1404,15 @@ async def exit_broker_positions(body: dict):
             # cannot be reparsed back to strike/expiry).
             broker_security_id=str(p.get("security_id") or symbol_token) or None,
             broker_exchange_segment=str(p.get("exchange", "") or "") or None,
+            known_ltp=_safe_num(p.get("ltp"), 0.0),
+            # Report exchange-side rejections (margin, freeze qty, …) instead
+            # of the broker's initial "accepted" ack.
+            wait_for_terminal=True,
         )
         try:
             resp = await asyncio.to_thread(broker.place_order, req)
-            ok = bool(resp and str(getattr(resp, "status", "")).upper() != "REJECTED")
+            status = getattr(resp, "status", None) if resp else None
+            ok = resp is not None and status not in (OrderStatus.REJECTED, OrderStatus.CANCELLED)
             results.append({
                 "account_id": account_id,
                 "account_name": entry["account_name"],
@@ -1355,16 +1420,22 @@ async def exit_broker_positions(body: dict):
                 "quantity": qty,
                 "side": side.value,
                 "ok": ok,
+                "status": getattr(status, "value", str(status or "")),
                 "order_id": getattr(resp, "order_id", "") if resp else "",
-                "message": getattr(resp, "message", "") if resp else "",
+                "message": getattr(resp, "message", "") if resp else "no response from broker",
             })
             if ok:
                 used_accounts.add(account_id)
+                exited_by_account.setdefault(account_id, []).append(req.trading_symbol)
+            elif side == OrderSide.BUY:
+                short_exit_failed.add(account_id)
         except Exception as exc:
             logger.exception(
                 "Manual exit failed account_id=%s symbol=%s",
                 account_id, req.trading_symbol,
             )
+            if side == OrderSide.BUY:
+                short_exit_failed.add(account_id)
             results.append({
                 "account_id": account_id,
                 "account_name": entry["account_name"],
@@ -1378,6 +1449,7 @@ async def exit_broker_positions(body: dict):
 
     if used_accounts:
         _mark_scanners_completed_for_today()
+        _apply_manual_exit_to_atl_scanners(exited_by_account, single_account=len(all_brokers) == 1)
 
     # Bust positions cache so the next poll reflects the exit immediately.
     await cache.delete_prefix("positions:")
@@ -1398,9 +1470,15 @@ async def rearm_after_manual_exit():
     return {"status": "ok", "message": "Strategies re-armed for today"}
 
 
-@app.post("/api/eod/snapshot")
-async def capture_broker_eod_snapshot():
-    """Persist current broker PnL/positions snapshot for history calendar."""
+async def capture_eod_snapshots() -> list[dict]:
+    """Persist today's broker PnL/positions snapshot for every active account.
+
+    Upserts one ``BrokerEODSnapshot`` row per (date, account) so repeated
+    captures refresh the day instead of double-counting it in History.
+    Accounts whose positions call failed (e.g. expired Dhan token) are
+    reported with ``error`` and leave any existing snapshot untouched.
+    """
+    from sqlalchemy import select
     from app.db.models import AsyncSessionLocal, BrokerEODSnapshot
 
     brokers = await _list_all_active_brokers()
@@ -1408,43 +1486,80 @@ async def capture_broker_eod_snapshot():
 
     per_account: list[dict] = []
     for entry in brokers:
+        account_name = entry["account_name"].upper()
         try:
             positions, broker_day = await asyncio.to_thread(
                 _extract_positions_for_ui,
                 entry["broker"],
-                entry["account_name"].upper(),
+                account_name,
                 int(entry["account_id"]),
             )
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "EOD snapshot: extract failed account_id=%s",
                 entry.get("account_id"),
             )
+            per_account.append({
+                "account_id": int(entry["account_id"]),
+                "account_name": account_name,
+                "error": str(exc),
+            })
+            continue
+
+        last_err = getattr(getattr(entry["broker"], "_client", None), "last_error", None)
+        if not positions and last_err:
+            logger.error(
+                "EOD snapshot skipped for %s (%s): broker API error %s - %s",
+                today, account_name, last_err.get("code", "?"), last_err.get("message", "?"),
+            )
+            per_account.append({
+                "account_id": int(entry["account_id"]),
+                "account_name": account_name,
+                "error": f"[{last_err.get('code', '?')}] {last_err.get('message', '?')}",
+            })
             continue
 
         async with AsyncSessionLocal() as session:
             async with session.begin():
-                session.add(
-                    BrokerEODSnapshot(
-                        date=today,
-                        account_name=entry["account_name"].upper(),
-                        broker_pnl=float(broker_day.get("total", 0.0) or 0.0),
-                        realised=float(broker_day.get("realised", 0.0) or 0.0),
-                        unrealised=float(broker_day.get("unrealised", 0.0) or 0.0),
-                        positions_count=len(positions),
-                        payload_json=json.dumps(positions),
+                existing = (
+                    await session.execute(
+                        select(BrokerEODSnapshot)
+                        .where(
+                            BrokerEODSnapshot.date == today,
+                            BrokerEODSnapshot.account_name == account_name,
+                        )
+                        .order_by(BrokerEODSnapshot.id.desc())
+                        .limit(1)
                     )
-                )
+                ).scalar_one_or_none()
+                values = {
+                    "broker_pnl": float(broker_day.get("total", 0.0) or 0.0),
+                    "realised": float(broker_day.get("realised", 0.0) or 0.0),
+                    "unrealised": float(broker_day.get("unrealised", 0.0) or 0.0),
+                    "positions_count": len(positions),
+                    "payload_json": json.dumps(positions),
+                }
+                if existing:
+                    for k, v in values.items():
+                        setattr(existing, k, v)
+                else:
+                    session.add(BrokerEODSnapshot(date=today, account_name=account_name, **values))
         per_account.append({
             "account_id": int(entry["account_id"]),
-            "account_name": entry["account_name"].upper(),
+            "account_name": account_name,
             "positions_count": len(positions),
             "broker_day_pnl": broker_day,
         })
+    return per_account
 
+
+@app.post("/api/eod/snapshot")
+async def capture_broker_eod_snapshot():
+    """Persist current broker PnL/positions snapshot for history calendar."""
+    per_account = await capture_eod_snapshots()
     return {
         "status": "ok",
-        "date": today,
+        "date": datetime.now(_IST).strftime("%Y-%m-%d"),
         "accounts": per_account,
     }
 
@@ -1498,6 +1613,16 @@ async def get_trade_history(
                 return a.id
         return None
 
+    def _latest_per_account(rows: list) -> list:
+        """Keep only the newest snapshot per (date, account) — older manual
+        captures inserted duplicates that would double-count PnL."""
+        latest: dict[tuple[str, str], Any] = {}
+        for r in rows:
+            key = (r.date, (r.account_name or "").strip().upper())
+            if key not in latest or (r.id or 0) > (latest[key].id or 0):
+                latest[key] = r
+        return list(latest.values())
+
     # ── Day detail ────────────────────────────────────────────────
     if target_date:
         async with AsyncSessionLocal() as session:
@@ -1516,6 +1641,7 @@ async def get_trade_history(
                 )
             ).scalars().all()
 
+        snap_rows = _latest_per_account(snap_rows)
         if filter_acct is not None:
             snap_rows = [s for s in snap_rows if _snap_matches(s, filter_acct)]
 
@@ -1580,6 +1706,7 @@ async def get_trade_history(
             )
         ).scalars().all()
 
+    snap_rows_all = _latest_per_account(snap_rows_all)
     if filter_acct is not None:
         snap_rows_all = [s for s in snap_rows_all if _snap_matches(s, filter_acct)]
 
@@ -2948,6 +3075,11 @@ async def force_close_atm():
         raise HTTPException(status_code=409, detail="Live frame for ATL index not available")
     try:
         await scanner.force_close(df_today, instrument)
+        if scanner.is_in_trade():
+            return {
+                "ok": False,
+                "message": "Some legs could not be closed; retrying every cycle. Check strategy events.",
+            }
         return {"ok": True}
     except Exception as exc:
         logger.exception("ATL force_close failed")
@@ -3041,6 +3173,11 @@ async def force_close_instance(instance_id: int):
         raise HTTPException(status_code=409, detail=f"Live frame for {instance_id} index not available")
     try:
         await scanner.force_close(df_today, instrument)
+        if scanner.is_in_trade():
+            return {
+                "ok": False,
+                "message": "Some legs could not be closed; retrying every cycle. Check strategy events.",
+            }
         return {"ok": True}
     except Exception as exc:
         logger.exception("[ATL] force_close for instance %s failed", instance_id)

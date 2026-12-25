@@ -80,6 +80,11 @@ class StrategyInstanceRegistry:
         first_id = min(self._scanners.keys())
         return self._scanners[first_id]
 
+    def account_id_for(self, instance_id: int) -> Optional[int]:
+        """BrokerAccount id the instance is bound to (None when unbound)."""
+        binding = self._binding.get(instance_id)
+        return binding[0] if binding else None
+
     async def sync_from_db(self) -> tuple[int, int, int]:
         """Reconcile the in-memory scanner fleet against the DB.
 
@@ -112,8 +117,17 @@ class StrategyInstanceRegistry:
         dropped = 0
 
         # 1. Drop scanners for rows that no longer exist / are inactive.
+        #    A scanner still holding legs is kept until it has flattened
+        #    them (its loader reports enabled=False, so it only exits).
         stale_ids = set(self._scanners.keys()) - wanted_ids
         for sid in stale_ids:
+            scanner = self._scanners.get(sid)
+            if scanner is not None and scanner.is_in_trade():
+                logger.info(
+                    "[Registry] Instance %s is inactive but still in trade; "
+                    "keeping it until its legs are closed", sid,
+                )
+                continue
             try:
                 self._drop(sid)
                 dropped += 1
