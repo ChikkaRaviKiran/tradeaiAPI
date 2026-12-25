@@ -179,7 +179,7 @@ async def symbol_checklist(symbol: str, events: list[dict], session: date, nxt: 
     except asyncio.TimeoutError:
         logger.warning("vol_concepts: IV backfill still running for %s", symbol)
     today = datetime.now(IST).date()
-    if open_today and datetime.now(IST).time() >= datetime.strptime("09:30", "%H:%M").time():
+    if open_today and not ctx.stale and datetime.now(IST).time() >= datetime.strptime("09:30", "%H:%M").time():
         iv_history.record(symbol, today, iv_rank_basis)
     rank = iv_history.rank_stats(iv_rank_basis, iv_history.history(symbol), today)
 
@@ -193,6 +193,7 @@ async def symbol_checklist(symbol: str, events: list[dict], session: date, nxt: 
         logger.info("vol_concepts: margin unavailable for %s", symbol, exc_info=True)
     return {
         "symbol": symbol, "spot": ctx.spot, "expiry": ctx.chain(0).expiry.isoformat(), "days_to_expiry": round(dte, 2),
+        "data_source": ctx.data_source, "data_as_of": ctx.data_as_of, "data_notice": ctx.data_notice,
         "atm_iv": round(iv_live, 4), "iv_rank_basis": round(iv_rank_basis, 4),
         "rv10": round(ctx.rv10, 4) if ctx.rv10 else None, "rv20": round(ctx.rv20, 4) if ctx.rv20 else None,
         **rank, "edge": edge, "events": ev, "sizing": size, "decision": decide(edge, ev, rank, dte),

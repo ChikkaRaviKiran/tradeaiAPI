@@ -45,6 +45,8 @@ def register_routes(app: FastAPI) -> None:
         if not body.get("fingerprint"):
             raise HTTPException(400, "Preview fingerprint missing — preview the strategy first")
         pv, ctx = await service.preview(str(body.get("strategy") or ""), str(body.get("symbol") or "NIFTY"), body.get("params") or {})
+        if ctx.stale:
+            raise HTTPException(409, {"message": ctx.data_notice or "Live prices unavailable — orders are disabled.", "preview": pv})
         service.check_against_preview(pv, body["fingerprint"], body.get("accepted_max_loss"), bool(body.get("accepted_unlimited_loss")))
         results, account = await service.execute(pv["legs"], symbol=ctx.symbol, exchange=ctx.exchange, mode=mode,
                                                   account_id=body.get("account_id"))

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import threading
 import time
 from datetime import date, datetime
+from pathlib import Path
 from typing import Optional
 
 from fastapi import HTTPException
@@ -30,6 +33,56 @@ _chain_lock = asyncio.Lock()
 _last_chain_call = 0.0
 
 SUPPORTED = ("NIFTY", "SENSEX")
+
+SNAPSHOT_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "vol_chain_snapshot.json"
+_SNAPSHOT_MIN_INTERVAL = 60.0
+_snapshot_saved_at: dict[str, float] = {}
+_snapshot_lock = threading.Lock()
+
+
+def friendly_data_error(exc: BaseException) -> str:
+    """Turn a Dhan data-API failure into a message a trader can act on."""
+    text = str(getattr(exc, "detail", "") or exc)
+    if isinstance(exc, asyncio.TimeoutError) or "timed out" in text.lower():
+        return "Dhan's option-chain request timed out. Try again in a minute."
+    if any(code in text for code in ("502", "503", "504")) or "Bad Gateway" in text or "Service Unavailable" in text:
+        return ("Dhan's market-data service is temporarily down (api.dhan.co returned a server error). "
+                "Orders and your account are unaffected; prices will load automatically when Dhan recovers.")
+    if any(code in text for code in ("401", "403")) or "token" in text.lower() or "DH-9" in text:
+        return "Dhan rejected the data request — the access token may have expired or the Data API isn't enabled. Refresh the Dhan token in Settings → Accounts."
+    return f"Dhan option-chain request failed: {text[:200]}"
+
+
+def _save_snapshot(symbol: str, expiries: list[str], chains: dict[str, dict]) -> None:
+    now = time.monotonic()
+    if now - _snapshot_saved_at.get(symbol, -1e9) < _SNAPSHOT_MIN_INTERVAL:
+        return
+    _snapshot_saved_at[symbol] = now
+    try:
+        with _snapshot_lock:
+            try:
+                data = json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                data = {}
+            prev = data.get(symbol, {})
+            today = datetime.now(IST).date().isoformat()
+            merged = {e: c for e, c in (prev.get("chains") or {}).items() if e >= today}
+            merged.update(chains)
+            data[symbol] = {"saved_at": datetime.now(IST).isoformat(), "expiries": expiries, "chains": merged}
+            SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SNAPSHOT_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(SNAPSHOT_FILE)
+    except Exception:
+        logger.warning("vol_strategies: could not save chain snapshot", exc_info=True)
+
+
+def _load_snapshot(symbol: str) -> Optional[dict]:
+    try:
+        with _snapshot_lock:
+            return json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8")).get(symbol)
+    except (FileNotFoundError, ValueError):
+        return None
 
 
 async def data_feed_client():
@@ -182,31 +235,49 @@ async def _future(client, symbol: str, exchange: str) -> Optional[FutureQuote]:
                        expiry=info["expiry"], ltp=float(ltp or 0), lot_size=int(info.get("lot_size") or 0))
 
 
+async def _live_chains(client, symbol: str, need_next: bool) -> tuple[list[str], dict[str, dict]]:
+    exps = await _expiries(client, symbol)
+    if not exps:
+        raise HTTPException(503, f"Dhan returned no active expiries for {symbol}")
+    chains = {}
+    for e in (exps[:2] if need_next else exps[:1]):
+        chains[e] = await _chain(client, symbol, e)
+    return exps, chains
+
+
+def _build_chains(raw: dict[str, dict]) -> tuple[float, list[ExpiryChain]]:
+    chains, spot = [], 0.0
+    for e in sorted(raw):
+        s, strikes = parse_chain(raw[e])
+        spot = spot or s
+        if strikes:
+            chains.append(ExpiryChain(expiry=date.fromisoformat(e), strikes=strikes))
+    return spot, chains
+
+
 async def load_context(symbol: str, *, need_next: bool = False, need_future: bool = False) -> MarketContext:
     symbol = symbol.upper()
     if symbol not in SUPPORTED:
         raise HTTPException(400, f"Supported indices: {', '.join(SUPPORTED)}")
     inst = get_instrument(symbol)
     client = await data_feed_client()
-    exps = await _expiries(client, symbol)
-    if not exps:
-        raise HTTPException(503, f"Dhan returned no active expiries for {symbol}")
-    wanted = exps[:2] if need_next else exps[:1]
-    chains, spot = [], 0.0
+    source, as_of, notice = "live", datetime.now(IST).isoformat(), None
     try:
-        for e in wanted:
-            data = await _chain(client, symbol, e)
-            s, strikes = parse_chain(data)
-            spot = spot or s
-            if strikes:
-                chains.append(ExpiryChain(expiry=date.fromisoformat(e), strikes=strikes))
-    except asyncio.TimeoutError:
-        raise HTTPException(504, "Dhan option-chain request timed out")
-    except HTTPException:
-        raise
+        exps, raw = await _live_chains(client, symbol, need_next)
+        _save_snapshot(symbol, exps, raw)
     except Exception as exc:
-        logger.exception("vol_strategies: chain fetch failed")
-        raise HTTPException(502, f"Dhan option-chain request failed: {exc}")
+        reason = friendly_data_error(exc)
+        logger.warning("vol_strategies: live chain unavailable for %s: %s", symbol, exc)
+        snap = _load_snapshot(symbol)
+        today = datetime.now(IST).date().isoformat()
+        usable = {e: c for e, c in ((snap or {}).get("chains") or {}).items() if e >= today}
+        if not usable:
+            raise HTTPException(503, reason)
+        wanted = sorted(usable)[: 2 if need_next else 1]
+        raw = {e: usable[e] for e in wanted}
+        source, as_of = "saved", snap.get("saved_at")
+        notice = f"{reason} Showing last saved prices — orders are disabled until live data returns."
+    spot, chains = _build_chains(raw)
     if not chains or spot <= 0:
         raise HTTPException(503, "Option chain is empty (market closed or data feed unavailable)")
 
@@ -216,8 +287,9 @@ async def load_context(symbol: str, *, need_next: bool = False, need_future: boo
     ctx = MarketContext(
         symbol=symbol, spot=spot, lot_size=int(inst.lot_size), strike_interval=float(inst.strike_interval),
         exchange=exchange, now=datetime.now(IST), expiries=chains, rv10=rv10, rv20=rv20, events=events,
+        data_source=source, data_as_of=as_of, data_notice=notice,
     )
-    if need_future:
+    if need_future and source == "live":
         fut = await _future(client, symbol, exchange)
         if fut and fut.ltp <= 0:
             k = ctx.atm_strike(0)

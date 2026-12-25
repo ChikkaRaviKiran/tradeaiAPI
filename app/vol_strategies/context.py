@@ -73,6 +73,13 @@ class MarketContext:
     rv20: Optional[float] = None
     events: list[dict] = field(default_factory=list)
     future: Optional[FutureQuote] = None
+    data_source: str = "live"  # "live" or "saved" (last good snapshot during a data outage)
+    data_as_of: Optional[str] = None
+    data_notice: Optional[str] = None
+
+    @property
+    def stale(self) -> bool:
+        return self.data_source != "live"
 
     # ── time ────────────────────────────────────────────────────────────
     def t_years(self, idx: int) -> float:

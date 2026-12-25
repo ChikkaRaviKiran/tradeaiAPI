@@ -194,6 +194,7 @@ def market_summary(ctx: MarketContext) -> dict:
         "sigma_points": round(ctx.sigma_points(0), 1),
         "skew": sk, "events": ctx.events, "signals": sig, "recommendation": recommend(ctx, sig),
         "system_paper_trading": bool(settings.paper_trading),
+        "data_source": ctx.data_source, "data_as_of": ctx.data_as_of, "data_notice": ctx.data_notice,
         "generated_at": datetime.now(IST).isoformat(),
     }
 
@@ -247,11 +248,14 @@ def build_preview(ctx: MarketContext, strategy: str, params: dict) -> dict:
         warnings.insert(0, "Unlimited / very large loss is possible on one side. Use a stop-loss and small size.")
     if metrics["estimated"]:
         warnings.append("Legs span two expiries: payoff after the near expiry is a Black-Scholes estimate.")
+    if ctx.stale:
+        warnings.insert(0, f"Live prices unavailable — this preview uses prices saved at {ctx.data_as_of}. Orders cannot be placed until live data returns.")
     return {
         "strategy": strategy, "strategy_name": _NAMES[strategy], "symbol": ctx.symbol, "spot": ctx.spot,
         "lot_size": ctx.lot_size, "params": params or {}, "legs": legs, "metrics": metrics,
         "notes": built.get("notes", []), "extra": built.get("extra", {}), "warnings": warnings,
         "fingerprint": fingerprint(legs), "system_paper_trading": bool(settings.paper_trading),
+        "data_source": ctx.data_source, "data_as_of": ctx.data_as_of,
         "generated_at": datetime.now(IST).isoformat(),
     }
 
@@ -428,6 +432,8 @@ def record(pv: dict, results: list[dict], account: dict, mode: str) -> dict:
 def hedge_plan(ctx: MarketContext, rec: dict) -> dict:
     if rec["strategy"] != "gamma_scalp":
         raise HTTPException(400, "Hedging is only available for Gamma Scalping positions")
+    if ctx.stale:
+        raise HTTPException(503, ctx.data_notice or "Live prices unavailable — hedging is disabled.")
     if ctx.future is None or ctx.future.ltp <= 0:
         raise HTTPException(503, "Index futures price unavailable — cannot compute a hedge")
     delta = 0.0
