@@ -254,6 +254,8 @@ def _extract_positions_for_ui(broker: Any, account_name: str, account_id: int = 
                 "sell_avg": _safe_num(p.get("sellAvg") or p.get("sellAverage"), 0.0),
                 "net_qty": net_qty,
                 "ltp": _safe_num(p.get("lastTradedPrice") or p.get("ltp"), 0.0),
+                "cost_price": _safe_num(p.get("costPrice"), 0.0),
+                "multiplier": _safe_num(p.get("multiplier"), 1.0) or 1.0,
                 "pnl": pnl,
                 "realised": realised,
                 "unrealised": unrealised,
@@ -596,6 +598,11 @@ async def lifespan(app: FastAPI):
         await _aks_stop()
     except Exception:
         logger.debug("Kill switch stop hook failed", exc_info=True)
+    if _dhan_feed is not None:
+        try:
+            await _dhan_feed.stop()
+        except Exception:
+            logger.debug("Dhan feed stop failed", exc_info=True)
     # Safety kill-switch: prevent any new real order execution during shutdown.
     settings.paper_trading = True
     orch = _state.get("orchestrator")
@@ -1276,9 +1283,104 @@ async def get_full_day_data(target_date: str):
 
 # ── Broker Replica Positions + Trade History ─────────────────────────────
 
-@app.get("/api/positions")
-async def get_broker_positions():
-    """Return active broker positions in UI-friendly shape (multi-account)."""
+_dhan_feed: Any = None
+
+
+async def _dhan_feed_credentials() -> Optional[tuple[str, str]]:
+    """Credentials for the shared Dhan feed: data-feed account first, then primary."""
+    from sqlalchemy import select
+    from app.db.account_models import BrokerAccount
+    from app.db.models import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as s:
+        rows = (
+            await s.execute(
+                select(BrokerAccount).where(
+                    BrokerAccount.is_active == True,  # noqa: E712
+                    BrokerAccount.broker == "dhan",
+                ).order_by(
+                    BrokerAccount.is_data_feed.desc(),
+                    BrokerAccount.is_primary.desc(),
+                    BrokerAccount.id.asc(),
+                )
+            )
+        ).scalars().all()
+    for r in rows:
+        if r.client_id and r.access_token:
+            return str(r.client_id), str(r.access_token)
+    return None
+
+
+def _get_dhan_feed():
+    global _dhan_feed
+    if _dhan_feed is None:
+        from app.data.dhan_feed import DhanLiveFeed
+        _dhan_feed = DhanLiveFeed(_dhan_feed_credentials)
+    _dhan_feed.start()
+    return _dhan_feed
+
+
+def _apply_live_prices(payload: dict, get_ltp, feed_status: Optional[dict] = None) -> dict:
+    """Re-price open Dhan positions with live LTPs and rebuild the totals.
+
+    Unrealised P&L is ``net_qty * (ltp - cost_price) * multiplier``, the
+    same basis Dhan uses. Rows without a live price keep the broker's
+    figures, so a dead feed degrades to exactly the polled behaviour.
+    """
+    out = dict(payload)
+    positions: list[dict] = []
+    repriced = 0
+    for p in payload.get("positions") or []:
+        item = dict(p)
+        net_qty = _safe_int(item.get("net_qty"), 0)
+        ltp = None
+        if net_qty != 0 and "cost_price" in item:
+            ltp = get_ltp(str(item.get("exchange") or ""), str(item.get("symboltoken") or ""))
+        if ltp:
+            cost = _safe_num(item.get("cost_price"), 0.0)
+            if cost <= 0:
+                cost = _safe_num(item.get("sell_avg") if net_qty < 0 else item.get("buy_avg"), 0.0)
+            if cost > 0:
+                mult = _safe_num(item.get("multiplier"), 1.0) or 1.0
+                unrealised = round(net_qty * (float(ltp) - cost) * mult, 2)
+                item["ltp"] = float(ltp)
+                item["unrealised"] = unrealised
+                item["pnl"] = round(_safe_num(item.get("realised"), 0.0) + unrealised, 2)
+                item["live"] = True
+                repriced += 1
+        positions.append(item)
+
+    by_account: dict[int, dict] = {}
+    for item in positions:
+        acc = by_account.setdefault(_safe_int(item.get("account_id"), 0), {"realised": 0.0, "unrealised": 0.0})
+        acc["realised"] += _safe_num(item.get("realised"), 0.0)
+        acc["unrealised"] += _safe_num(item.get("unrealised"), 0.0)
+
+    if repriced:
+        accounts = []
+        for a in payload.get("accounts") or []:
+            a = dict(a)
+            sums = by_account.get(_safe_int(a.get("account_id"), 0))
+            if sums is not None:
+                a["realised"] = round(sums["realised"], 2)
+                a["unrealised"] = round(sums["unrealised"], 2)
+                a["total"] = round(sums["realised"] + sums["unrealised"], 2)
+            accounts.append(a)
+        out["accounts"] = accounts
+        realised = sum(v["realised"] for v in by_account.values())
+        unrealised = sum(v["unrealised"] for v in by_account.values())
+        out["broker_day_pnl"] = {
+            "realised": round(realised, 2),
+            "unrealised": round(unrealised, 2),
+            "total": round(realised + unrealised, 2),
+        }
+    out["positions"] = positions
+    out["live"] = {**(feed_status or {}), "repriced": repriced}
+    return out
+
+
+async def _load_broker_positions() -> dict:
+    """Broker positions for every account, cached briefly across callers."""
     cache_key = "positions:all"
 
     cached_payload = await cache.get_json(cache_key)
@@ -1335,11 +1437,52 @@ async def get_broker_positions():
         },
         "accounts": per_account,
     }
-    # Short TTL: dashboard polls every 10s, broker call typically 200-500ms.
-    # 3s cap keeps positions essentially live while collapsing duplicate hits
-    # from multiple tabs/users.
+    # Short TTL: positions only change on fills, and live prices are
+    # overlaid separately. Collapses hits from many tabs/stream clients.
     await cache.set_json(cache_key, payload, ttl_seconds=3)
     return payload
+
+
+async def _live_positions_payload() -> dict:
+    payload = await _load_broker_positions()
+    has_dhan = any(a.get("broker_type") == "dhan" for a in payload.get("accounts") or [])
+    if not has_dhan:
+        return payload
+    feed = _get_dhan_feed()
+    feed.watch(
+        (p.get("exchange"), p.get("symboltoken"))
+        for p in payload.get("positions") or []
+        if "cost_price" in p and _safe_int(p.get("net_qty"), 0) != 0
+    )
+    return _apply_live_prices(payload, feed.get_ltp, feed.status())
+
+
+@app.get("/api/positions")
+async def get_broker_positions():
+    """Return active broker positions in UI-friendly shape (multi-account)."""
+    return await _live_positions_payload()
+
+
+@app.get("/api/positions/stream")
+async def stream_broker_positions(request: Request):
+    """Server-sent events: the positions payload, re-priced every second."""
+    from fastapi.responses import StreamingResponse
+
+    async def events():
+        while not await request.is_disconnected():
+            try:
+                payload = await _live_positions_payload()
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
+            except Exception as exc:
+                logger.warning("Positions stream tick failed: %s", exc)
+                yield f"event: failure\ndata: {json.dumps({'detail': str(exc)[:200]})}\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/positions/exit")
