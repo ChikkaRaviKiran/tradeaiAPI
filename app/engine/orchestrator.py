@@ -94,6 +94,8 @@ NO_NEW_ENTRY_AFTER = dtime(12, 0)  # Latest entry window ends at 12:00
 
 # ── Production filters (synced with backtest runner) ─────────────────
 DAILY_LOSS_CAP = -1500        # Absolute daily PnL cap (₹) — stop trading once hit
+# ~16 months: covers iv_history's 400-day lookback plus backtest headroom.
+OPTION_CANDLE_RETENTION_DAYS = 485
 GAP_SKIP_PCT = 1.0            # Skip entire day if any instrument opens with gap > this %
 
 # ── Per-strategy time windows  (backtest-proven edge) ────────────────
@@ -3977,8 +3979,10 @@ class Orchestrator:
     async def _cleanup_old_data(self) -> None:
         """Remove old data from non-essential DB tables after market close.
 
-        Keeps: trades, option_candles, index_candles, daily_reports (permanent).
-        Cleans: market_snapshots, signals, alert_records older than 90 days.
+        Keeps: trades, index_candles, daily_reports (permanent).
+        Cleans: market_snapshots, signals, alert_records older than 90 days;
+        option_candles older than OPTION_CANDLE_RETENTION_DAYS or for indices
+        that are no longer enabled.
         """
         try:
             from app.db.models import AsyncSessionLocal
@@ -4005,6 +4009,22 @@ class Orchestrator:
                     if count > 0:
                         logger.info("  %s: deleted %d old rows", table, count)
                 await session.commit()
+
+            # option_candles: rolling window for enabled indices only. It is the
+            # bulk of the DB (1-min chains) and only backtests / IV history read it.
+            keep = sorted({i.symbol for i in get_enabled_instruments()})
+            oc_cutoff = (datetime.now(IST) - timedelta(days=OPTION_CANDLE_RETENTION_DAYS)).strftime("%Y-%m-%d")
+            if keep:
+                async with AsyncSessionLocal() as session:
+                    result = await session.execute(
+                        _sql_text("DELETE FROM option_candles WHERE date < :cutoff OR NOT (instrument = ANY(:keep))"),
+                        {"cutoff": oc_cutoff, "keep": keep},
+                    )
+                    await session.commit()
+                    total_deleted += result.rowcount
+                    if result.rowcount > 0:
+                        logger.info("  option_candles: deleted %d rows (before %s or not in %s)",
+                                    result.rowcount, oc_cutoff, keep)
 
             logger.info("DB cleanup done: %d total rows removed", total_deleted)
         except Exception:
