@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +28,8 @@ MIN_HISTORY = 60
 # rows can't be dated with the current weekday rule.
 HISTORY_FLOOR = date(2025, 9, 1)
 IV_SANE = (0.04, 0.60)
+BACKFILL_BLOCKED_FROM = time(9, 0)
+BACKFILL_BLOCKED_UNTIL = time(15, 45)
 
 _lock = threading.Lock()
 _backfill_lock = asyncio.Lock()
@@ -152,16 +154,27 @@ def _compute_series(symbol: str, by_day: dict[str, list[tuple]]) -> dict[str, fl
     return out
 
 
+def _in_market_window(now: Optional[datetime] = None) -> bool:
+    t = (now or datetime.now(IST)).time()
+    return BACKFILL_BLOCKED_FROM <= t <= BACKFILL_BLOCKED_UNTIL
+
+
 async def ensure_backfill(symbol: str) -> None:
-    """One-time backfill from option_candles (runs in the background on first use)."""
-    if symbol in _backfilled:
+    """One-time backfill from option_candles.
+
+    The query scans the whole option_candles table (millions of rows, GBs) and
+    swap-thrashed the small production box into a 10-minute freeze during
+    market hours, so it never runs between 09:00 and 15:45 IST and is attempted
+    at most once per process — a timeout/cancel must not trigger a re-scan.
+    """
+    if symbol in _backfilled or _in_market_window():
         return
     async with _backfill_lock:
         if symbol in _backfilled:
             return
+        _backfilled.add(symbol)
         existing = history(symbol)
         if len(existing) >= MIN_HISTORY:
-            _backfilled.add(symbol)
             return
         try:
             from sqlalchemy import text
@@ -186,5 +199,3 @@ async def ensure_backfill(symbol: str) -> None:
             logger.info("iv_history: backfilled %s with %d days", symbol, len(computed))
         except Exception:
             logger.exception("iv_history: backfill failed for %s", symbol)
-            return
-        _backfilled.add(symbol)
