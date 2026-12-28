@@ -41,6 +41,15 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("token", market.friendly_data_error(RuntimeError("401 Client Error")))
         self.assertIn("timed out", market.friendly_data_error(asyncio.TimeoutError()))
 
+    def test_friendly_messages_use_dhan_error_code(self):
+        not_subscribed = 'Dhan data API optionchain HTTP 400: {"data":{"806":"Data APIs not Subscribed"},"status":"failed"}'
+        self.assertIn("not subscribed to Data APIs", market.friendly_data_error(RuntimeError(not_subscribed)))
+        rate = 'HTTP 429: {"errorCode":"DH-904","errorMessage":"Too many requests"}'
+        self.assertIn("rate-limited", market.friendly_data_error(RuntimeError(rate)))
+        expired = 'HTTP 401: {"errorCode":"DH-901","errorMessage":"Access token is invalid or expired"}'
+        self.assertIn("access token", market.friendly_data_error(RuntimeError(expired)))
+        self.assertNotIn("not subscribed", market.friendly_data_error(RuntimeError("security 18060 failed")))
+
     async def test_live_success_saves_then_outage_uses_snapshot(self):
         with patch.object(market, "_live_chains", AsyncMock(return_value=(["2099-01-06"], {"2099-01-06": _raw_chain()}))):
             live = await market.load_context("NIFTY")

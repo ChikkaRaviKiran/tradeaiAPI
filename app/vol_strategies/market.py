@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import threading
 import time
 from datetime import date, datetime
@@ -48,8 +49,23 @@ def friendly_data_error(exc: BaseException) -> str:
     if any(code in text for code in ("502", "503", "504")) or "Bad Gateway" in text or "Service Unavailable" in text:
         return ("Dhan's market-data service is temporarily down (api.dhan.co returned a server error). "
                 "Orders and your account are unaffected; prices will load automatically when Dhan recovers.")
-    if any(code in text for code in ("401", "403")) or "token" in text.lower() or "DH-9" in text:
-        return "Dhan rejected the data request — the access token may have expired or the Data API isn't enabled. Refresh the Dhan token in Settings → Accounts."
+    lower = text.lower()
+
+    def has(*codes: str) -> bool:
+        return any(re.search(rf"(?<![\w-]){re.escape(c)}(?!\w)", text) for c in codes)
+
+    detail = f" (Dhan: {text[:160]})"
+    if has("806", "DH-902") or "not subscribed" in lower:
+        return ("Dhan says this account is not subscribed to Data APIs. Trading still works, but live prices need the "
+                "Data API plan — activate it at web.dhan.co → DhanHQ Trading APIs." + detail)
+    if has("DH-904", "805", "429") or "too many" in lower:
+        return "Dhan rate-limited the data request; it will retry automatically." + detail
+    if has("DH-905") or "invalid ip" in lower:
+        return "Dhan rejected the request from this server's IP. Check the static IP whitelisted in Dhan." + detail
+    if has("DH-901", "807", "808", "809", "810", "401") or "expired" in lower or "authenticat" in lower:
+        return "Dhan rejected the access token. Refresh the Dhan token in Settings → Accounts." + detail
+    if has("403") or "DH-9" in text:
+        return "Dhan rejected the data request." + detail
     return f"Dhan option-chain request failed: {text[:200]}"
 
 

@@ -208,7 +208,13 @@ class DhanClient:
             proxies=proxies,
             timeout=20,
         )
-        response.raise_for_status()
+        if not response.ok:
+            # raise_for_status() drops Dhan's JSON body (errorCode / data code),
+            # which is the only way to tell "token expired" from "Data API not
+            # subscribed" or "rate limited".
+            raise RuntimeError(
+                f"Dhan data API {path} HTTP {response.status_code}: {(response.text or '').strip()[:300]}"
+            )
         data = response.json()
         valid_status = str(data.get("status", "")).lower() in {"success", "ok"}
         valid_margin = isinstance(data, dict) and (data.get("totalMargin") is not None or data.get("total_margin") is not None)
