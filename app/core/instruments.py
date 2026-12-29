@@ -245,6 +245,17 @@ def get_enabled_instruments() -> list[InstrumentConfig]:
     return [i for i in _ALL_INSTRUMENTS.values() if i.enabled]
 
 
+# Broker instrument masters list every contract on the exchange (~230k rows,
+# ~550 MB as Python dicts). Strategies only trade the enabled indices' near
+# weekly expiries, so the masters are filtered to these on load.
+MASTER_OPTION_WINDOW_DAYS = 16  # current + next weekly expiry, with holiday slack
+
+
+def master_underlyings() -> set[str]:
+    """Index underlyings whose contracts are kept from broker instrument masters."""
+    return {i.symbol.upper() for i in get_enabled_instruments() if i.is_index} | {"NIFTY", "SENSEX"}
+
+
 def get_indices() -> list[InstrumentConfig]:
     """Return all index instruments."""
     return [i for i in _ALL_INSTRUMENTS.values() if i.is_index]

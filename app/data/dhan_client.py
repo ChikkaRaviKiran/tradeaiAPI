@@ -17,7 +17,6 @@ formats.
 from __future__ import annotations
 
 import csv
-import io
 import logging
 import threading
 import time
@@ -60,6 +59,9 @@ SCRIP_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.cs
 _SCRIP_LOCK = threading.Lock()
 _SCRIP_ROWS: list[dict] = []
 _SCRIP_DATE: Optional[date] = None
+# securityId -> lot size for every index derivative (all expiries), so the
+# kill switch can split any open index position even outside the kept window.
+_SCRIP_LOT_BY_SECURITY: dict[str, int] = {}
 _INDEX_LOCK = threading.Lock()
 _OPTION_INDEX: dict[tuple, dict] = {}
 _OPTION_INDEX_ROWS: Optional[list] = None
@@ -454,7 +456,7 @@ class DhanClient:
     # ── Instrument master ────────────────────────────────────────────
 
     def _load_scrip_master(self, force: bool = False) -> list[dict]:
-        global _SCRIP_ROWS, _SCRIP_DATE
+        global _SCRIP_ROWS, _SCRIP_DATE, _SCRIP_LOT_BY_SECURITY
         today = datetime.now(_IST).date()
         if not force and _SCRIP_ROWS and _SCRIP_DATE == today:
             return _SCRIP_ROWS
@@ -462,19 +464,68 @@ class DhanClient:
             if not force and _SCRIP_ROWS and _SCRIP_DATE == today:
                 return _SCRIP_ROWS
             try:
-                r = requests.get(SCRIP_MASTER_URL, timeout=60)
-                r.raise_for_status()
-                reader = csv.DictReader(io.StringIO(r.text))
-                rows = [row for row in reader]
+                from app.core.instruments import MASTER_OPTION_WINDOW_DAYS, master_underlyings
+
+                underlyings = master_underlyings()
+                horizon = today + timedelta(days=MASTER_OPTION_WINDOW_DAYS)
+                rows: list[dict] = []
+                lots: dict[str, int] = {}
+                seen = 0
+                # Stream + filter: holding the whole CSV as dicts costs ~400 MB.
+                with requests.get(SCRIP_MASTER_URL, timeout=60, stream=True) as r:
+                    r.raise_for_status()
+                    r.encoding = "utf-8-sig"
+                    for row in csv.DictReader(r.iter_lines(decode_unicode=True)):
+                        seen += 1
+                        if self._keep_scrip_row(row, underlyings, today, horizon, lots):
+                            rows.append(row)
+                if not any(
+                    self._row_get(r_, "SEM_INSTRUMENT_NAME", "INSTRUMENT", "INSTRUMENT_TYPE").upper() == "OPTIDX"
+                    for r_ in rows
+                ):
+                    logger.error(
+                        "Dhan scrip master: no %s options kept from %d rows — schema change?",
+                        sorted(underlyings), seen,
+                    )
                 _SCRIP_ROWS = rows
                 _SCRIP_DATE = today
+                _SCRIP_LOT_BY_SECURITY = lots
                 self._instrument_cache = rows
                 self._instrument_cache_date = today
-                logger.info("Dhan scrip master loaded: %d rows", len(rows))
+                logger.info(
+                    "Dhan scrip master loaded: kept %d of %d rows (%s, options ≤ %s)",
+                    len(rows), seen, ",".join(sorted(underlyings)), horizon,
+                )
                 return rows
             except Exception:
                 logger.exception("Dhan scrip master download failed")
                 return _SCRIP_ROWS  # may be empty or yesterday's copy
+
+    @classmethod
+    def _keep_scrip_row(
+        cls, row: dict, underlyings: set[str], today: date, horizon: date, lots: dict[str, int],
+    ) -> bool:
+        """Keep index rows, plus futures and near-expiry options of ``underlyings``."""
+        instr = cls._row_get(row, "SEM_INSTRUMENT_NAME", "INSTRUMENT", "INSTRUMENT_TYPE").upper()
+        if instr == "INDEX":
+            return True
+        if instr not in {"OPTIDX", "FUTIDX"}:
+            return False
+        sec_id = cls._row_get(row, "SEM_SMST_SECURITY_ID", "SECURITY_ID")
+        if sec_id:
+            try:
+                lot = int(float(cls._row_get(row, "SEM_LOT_UNITS", "LOT_SIZE", "LOT_UNITS") or 0))
+            except ValueError:
+                lot = 0
+            if lot > 0:
+                lots[sec_id] = lot
+        under = cls._row_get(row, "SM_SYMBOL_NAME", "UNDERLYING_SYMBOL", "SYMBOL_NAME", "DISPLAY_NAME").upper()
+        if under not in underlyings:
+            return False
+        expiry = cls._parse_expiry(cls._row_get(row, "SEM_EXPIRY_DATE", "SM_EXPIRY_DATE", "EXPIRY_DATE"))
+        if not expiry or expiry < today:
+            return False
+        return instr == "FUTIDX" or expiry <= horizon
 
     def _option_row_key(self, row: dict) -> Optional[tuple]:
         """Index key mirroring the exact-underlying match in _find_option_row."""
@@ -573,6 +624,10 @@ class DhanClient:
         target = str(security_id or "").strip()
         if not target:
             return 0
+        self._load_scrip_master()
+        lot = _SCRIP_LOT_BY_SECURITY.get(target)
+        if lot:
+            return lot
         for row in self._load_scrip_master():
             sec_id = self._row_get(row, "SEM_SMST_SECURITY_ID", "SECURITY_ID")
             if sec_id == target:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import threading
 import time
 import math
 from datetime import datetime, timedelta
@@ -22,6 +24,46 @@ if TYPE_CHECKING:
     from app.data.angelone_ws import AngelOneWebSocket
 
 logger = logging.getLogger(__name__)
+
+ANGEL_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
+_MASTER_RETRY_SECONDS = 600
+
+# Process-wide, filtered instrument master shared by every AngelOneClient
+# (one per account plus collectors); the full list is ~160 MB per copy.
+_MASTER_LOCK = threading.Lock()
+_MASTER: list[dict] = []
+_MASTER_DATE = None
+_MASTER_FAILED_AT = 0.0
+_DERIV_INDEX: dict[str, dict] = {}
+_LOT_BY_NAME: dict[str, int] = {}
+
+
+def _iter_json_array(text: str):
+    """Yield the objects of a top-level JSON array one at a time."""
+    decoder = json.JSONDecoder()
+    i, n = text.index("[") + 1, len(text)
+    while True:
+        while i < n and text[i] in " \t\r\n,":
+            i += 1
+        if i >= n or text[i] == "]":
+            return
+        obj, i = decoder.raw_decode(text, i)
+        yield obj
+
+
+def _keep_master_item(item: dict, underlyings: set[str], today, horizon) -> bool:
+    if item.get("exch_seg") not in ("NFO", "BFO") or item.get("name") not in underlyings:
+        return False
+    kind = item.get("instrumenttype")
+    if kind not in ("OPTIDX", "FUTIDX"):
+        return False
+    try:
+        expiry = datetime.strptime(item.get("expiry", ""), "%d%b%Y").date()
+    except ValueError:
+        return False
+    if expiry < today:
+        return False
+    return kind == "FUTIDX" or expiry <= horizon
 
 
 def _mask_proxy(url: str) -> str:
@@ -67,21 +109,28 @@ class AngelOneClient:
     # ── Instrument Master Cache ─────────────────────────────────────────
 
     def _get_instrument_master(self) -> list:
-        """Download and cache the AngelOne instrument master JSON.
+        """Return the shared, filtered AngelOne instrument master.
 
-        Cached for the lifetime of this client (one trading day).
-        Also builds an NFO symbol index for O(1) lookups.
-        Retries up to 3 times with increasing timeout on failure.
+        Keeps only near-expiry options and futures of the enabled indices
+        (see ``master_underlyings``); reloaded once per IST day. Also exposes
+        the NFO/BFO symbol index used for O(1) option lookups.
         """
-        if self._instrument_master is not None:
-            return self._instrument_master
+        today = datetime.now(_IST).date()
+        if _MASTER_DATE != today and time.monotonic() - _MASTER_FAILED_AT > _MASTER_RETRY_SECONDS:
+            with _MASTER_LOCK:
+                if _MASTER_DATE != today and time.monotonic() - _MASTER_FAILED_AT > _MASTER_RETRY_SECONDS:
+                    self._load_instrument_master(today)
+        self._instrument_master = _MASTER
+        self._nfo_symbol_index = _DERIV_INDEX
+        return _MASTER
 
-        import json
+    def _load_instrument_master(self, today) -> None:
+        global _MASTER, _MASTER_DATE, _MASTER_FAILED_AT, _DERIV_INDEX, _LOT_BY_NAME
         from urllib.request import urlopen
         from urllib.error import URLError
+        from app.core.instruments import MASTER_OPTION_WINDOW_DAYS, master_underlyings
 
-        url = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
-
+        text = None
         for attempt in range(3):
             timeout = 60 + (attempt * 30)  # 60s, 90s, 120s
             try:
@@ -89,31 +138,53 @@ class AngelOneClient:
                     "Downloading AngelOne instrument master (~20MB) attempt %d/3 (timeout=%ds)...",
                     attempt + 1, timeout,
                 )
-                with urlopen(url, timeout=timeout) as resp:
-                    self._instrument_master = json.loads(resp.read().decode())
-                logger.info("Instrument master loaded: %d instruments", len(self._instrument_master))
+                with urlopen(ANGEL_MASTER_URL, timeout=timeout) as resp:
+                    text = resp.read().decode()
                 break
             except (URLError, TimeoutError, OSError) as e:
                 logger.warning("Instrument master download attempt %d/3 failed: %s", attempt + 1, e)
                 if attempt < 2:
                     time.sleep(5)
-        else:
-            logger.error("Failed to download instrument master after 3 attempts")
-            self._instrument_master = []
-            return self._instrument_master
+        if text is None:
+            _MASTER_FAILED_AT = time.monotonic()
+            logger.error(
+                "Failed to download instrument master after 3 attempts; %s",
+                "keeping previous copy" if _MASTER else "no instruments available",
+            )
+            return
 
-        # Build derivative symbol -> token index for fast option lookups (NFO + BFO)
-        for item in self._instrument_master:
-            if item.get("exch_seg") in (self.nfo_exchange, "BFO"):
-                sym = item.get("symbol", "")
-                if sym:
-                    self._nfo_symbol_index[sym] = {
-                        "tradingsymbol": sym,
-                        "symboltoken": item.get("token", ""),
-                        "exch_seg": item.get("exch_seg", ""),
-                    }
-        logger.info("Derivative symbol index built: %d entries (NFO+BFO)", len(self._nfo_symbol_index))
-        return self._instrument_master
+        underlyings = master_underlyings()
+        horizon = today + timedelta(days=MASTER_OPTION_WINDOW_DAYS)
+        kept: list[dict] = []
+        index: dict[str, dict] = {}
+        lots: dict[str, int] = {}
+        seen = 0
+        for item in _iter_json_array(text):
+            seen += 1
+            name = item.get("name")
+            if item.get("exch_seg") == "NFO" and name and name not in lots:
+                try:
+                    lots[name] = int(item["lotsize"])
+                except (KeyError, ValueError, TypeError):
+                    pass
+            if not _keep_master_item(item, underlyings, today, horizon):
+                continue
+            kept.append(item)
+            sym = item.get("symbol", "")
+            if sym:
+                index[sym] = {
+                    "tradingsymbol": sym,
+                    "symboltoken": item.get("token", ""),
+                    "exch_seg": item.get("exch_seg", ""),
+                }
+        del text
+        if not any(i.get("instrumenttype") == "OPTIDX" for i in kept):
+            logger.error("AngelOne master: no %s options kept from %d rows", sorted(underlyings), seen)
+        _MASTER, _DERIV_INDEX, _LOT_BY_NAME, _MASTER_DATE = kept, index, lots, today
+        logger.info(
+            "Instrument master loaded: kept %d of %d instruments (%s, options <= %s)",
+            len(kept), seen, ",".join(sorted(underlyings)), horizon,
+        )
 
     def get_lot_size(self, symbol_name: str) -> int | None:
         """Look up the NFO lot size for a given instrument from the instrument master.
@@ -124,17 +195,8 @@ class AngelOneClient:
         Returns:
             Lot size as int, or None if not found.
         """
-        instruments = self._get_instrument_master()
-        for item in instruments:
-            if (
-                item.get("exch_seg") == self.nfo_exchange
-                and item.get("name", "") == symbol_name
-            ):
-                try:
-                    return int(item["lotsize"])
-                except (KeyError, ValueError):
-                    continue
-        return None
+        self._get_instrument_master()
+        return _LOT_BY_NAME.get(symbol_name)
 
     # ── Authentication ────────────────────────────────────────────────────
 
