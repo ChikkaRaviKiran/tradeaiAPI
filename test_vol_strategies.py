@@ -117,6 +117,18 @@ class BuilderTests(unittest.TestCase):
             preview("iron_fly", {"lots": 0})
         self.assertEqual(cm.exception.status_code, 422)
 
+    def test_expected_pnl_shows_edge_when_iv_exceeds_realized(self):
+        fly = preview("iron_fly", rv=0.08)[0]["metrics"]
+        self.assertGreater(fly["expected_pnl_rv"], 0)
+        self.assertGreater(fly["expected_pnl_rv"], fly["expected_pnl_iv"])
+        self.assertEqual(fly["expected_pnl_after_charges"], fly["expected_pnl_rv"] - fly["charges_round_trip"])
+        straddle = preview("event_straddle", rv=0.08)[0]["metrics"]
+        self.assertLess(straddle["expected_pnl_rv"], 0)
+
+    def test_expected_pnl_near_zero_when_realized_matches_implied(self):
+        m = preview("iron_fly", rv=0.12)[0]["metrics"]
+        self.assertLess(abs(m["expected_pnl_rv"]), 0.1 * m["max_profit"])
+
 
 class SignalTests(unittest.TestCase):
     def test_iron_fly_blocked_by_high_impact_event(self):

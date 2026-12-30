@@ -241,6 +241,8 @@ def build_preview(ctx: MarketContext, strategy: str, params: dict) -> dict:
     metrics["charges_round_trip"] = ch["round_trip"]
     metrics["max_profit_after_charges"] = None if metrics["max_profit"] is None else metrics["max_profit"] - ch["round_trip"]
     metrics["max_loss_after_charges"] = None if metrics["max_loss"] is None else metrics["max_loss"] - ch["round_trip"]
+    ev = metrics["expected_pnl_rv"] if metrics["expected_pnl_rv"] is not None else metrics["expected_pnl_iv"]
+    metrics["expected_pnl_after_charges"] = None if ev is None else ev - ch["round_trip"]
     ltp_priced = [f"{l['strike']:g} {l['option_type']}" for l in legs if l.get("price_basis") == "ltp"]
     if ltp_priced:
         warnings.append("No live bid/ask for " + ", ".join(ltp_priced) + " — priced at last traded price; actual fills may be worse.")

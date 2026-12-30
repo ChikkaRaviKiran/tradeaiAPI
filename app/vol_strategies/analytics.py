@@ -88,6 +88,23 @@ def position_greeks(ctx: MarketContext, legs: list[dict]) -> dict:
     }
 
 
+def _outcome_stats(ctx: MarketContext, xs: list[float], ys: list[float], t: float, sigma: float):
+    """(probability of profit, expected P&L) at the horizon under a driftless lognormal."""
+    if not sigma or sigma <= 0 or t <= 0:
+        return None, None
+    pop_num = ev_num = den = 0.0
+    for i in range(1, len(xs)):
+        w = (xs[i] - xs[i - 1]) * 0.5 * (lognormal_pdf(xs[i], ctx.spot, t, sigma) + lognormal_pdf(xs[i - 1], ctx.spot, t, sigma))
+        mid = (ys[i] + ys[i - 1]) / 2
+        den += w
+        ev_num += w * mid
+        if mid > 0:
+            pop_num += w
+    if not den:
+        return None, None
+    return pop_num / den, ev_num / den
+
+
 def evaluate(ctx: MarketContext, legs: list[dict]) -> dict:
     h = _horizon_idx(legs)
     t_h = ctx.t_years(h)
@@ -104,14 +121,9 @@ def evaluate(ctx: MarketContext, legs: list[dict]) -> dict:
     max_profit = max(ys)
     max_loss = min(ys)
 
-    # probability of profit at the horizon under a driftless lognormal
-    pop_num = pop_den = 0.0
-    for i in range(1, len(xs)):
-        w = (xs[i] - xs[i - 1]) * 0.5 * (lognormal_pdf(xs[i], ctx.spot, t_h, sigma) + lognormal_pdf(xs[i - 1], ctx.spot, t_h, sigma))
-        pop_den += w
-        if (ys[i] + ys[i - 1]) / 2 > 0:
-            pop_num += w
-    pop = pop_num / pop_den if pop_den else None
+    pop, ev_iv = _outcome_stats(ctx, xs, ys, t_h, sigma)
+    rv = ctx.rv20 or ctx.rv10
+    ev_rv = _outcome_stats(ctx, xs, ys, t_h, rv)[1] if rv else None
 
     net_premium = sum(-_SIGN[l["side"]] * l["premium"] * l["quantity"] for l in legs if l["instrument_type"] == "OPTION")
 
@@ -139,6 +151,12 @@ def evaluate(ctx: MarketContext, legs: list[dict]) -> dict:
         "premium_type": "credit" if net_premium > 0 else "debit",
         "probability_of_profit": round(pop, 3) if pop is not None else None,
         "reward_to_risk": round(rr, 2) if rr is not None else None,
+        # Expected P&L at the horizon. At implied vol it is ~0 minus the
+        # bid/ask paid (options are priced for that); the edge shows up when
+        # the index keeps moving like it has (realized vol).
+        "expected_pnl_iv": round(ev_iv, 0) if ev_iv is not None else None,
+        "expected_pnl_rv": round(ev_rv, 0) if ev_rv is not None else None,
+        "realized_vol": round(rv, 4) if rv else None,
         "greeks": position_greeks(ctx, legs),
         "scenarios": scenarios,
         "chart": chart,
